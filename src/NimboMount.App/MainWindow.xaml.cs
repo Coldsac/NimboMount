@@ -8,6 +8,7 @@ using System.Windows.Media;
 using System.Windows.Threading;
 using NimboMount.Drive;
 using NimboMount.Mega;
+using NimboMount.Update;
 
 namespace NimboMount;
 
@@ -26,13 +27,23 @@ public partial class MainWindow : Window
     private bool _mounted;
     private bool _applyingStartup;
     private readonly UploadMeter _uploads = new();
+    private readonly DispatcherTimer _updateTimer;
     private long _uploadPaintAt;
+    private CancellationTokenSource? _changes;
+    private AppUpdater? _updates;
+    private AppRelease? _available;
+    private Version? _announcedUpdate;
+    private int _checkingUpdate;
+    private bool _updateReady;
+    private System.Windows.Forms.ToolStripMenuItem? _updateItem;
 
     public MainWindow()
     {
         InitializeComponent();
         _refreshTimer = new DispatcherTimer { Interval = TimeSpan.FromSeconds(45) };
         _refreshTimer.Tick += async (_, _) => await RefreshCloudAsync();
+        _updateTimer = new DispatcherTimer { Interval = TimeSpan.FromHours(6) };
+        _updateTimer.Tick += async (_, _) => await CheckForUpdateAsync();
         for (var letter = 'A'; letter <= 'Z'; letter++)
         {
             LetterBox.Items.Add(letter + ":");
@@ -42,6 +53,9 @@ public partial class MainWindow : Window
     private async void OnLoaded(object sender, RoutedEventArgs e)
     {
         CreateTray();
+        VersionText.Text = "Version " + ReleaseFeed.Format(AppVersion.Current);
+        _updateTimer.Start();
+        _ = CheckForUpdateAsync();
         var settings = SessionStore.LoadSettings();
         EmailInput.Text = settings.Email;
         RememberBox.IsChecked = settings.Remember;
@@ -199,6 +213,9 @@ public partial class MainWindow : Window
             return;
         }
 
+        _updateTimer.Stop();
+        _updates?.Dispose();
+        _updates = null;
         SaveSettings();
         if (_tray != null)
         {
@@ -349,6 +366,7 @@ public partial class MainWindow : Window
             Log("MEGA is mounted at " + point);
             SetStatus("Mounted at " + point, "#3DDC97");
             _refreshTimer.Start();
+            StartChanges();
         }
         catch (Exception ex)
         {
@@ -365,6 +383,7 @@ public partial class MainWindow : Window
 
     private async Task<bool> UnmountAsync()
     {
+        StopChanges();
         if (!_mounted || _drive == null)
         {
             _mounted = false;
@@ -389,10 +408,83 @@ public partial class MainWindow : Window
         }
         catch (Exception ex)
         {
+            StartChanges();
             Log("The drive stayed mounted because an upload failed.");
             Log(Unwrap(ex).Message);
             SetStatus("Unmount stopped. An upload still needs to finish.", "#FF8A80");
             return false;
+        }
+    }
+
+    private void StartChanges()
+    {
+        StopChanges();
+        if (_client == null || _fileSystem == null || !_mounted)
+        {
+            return;
+        }
+
+        var client = _client;
+        var fileSystem = _fileSystem;
+        var cts = new CancellationTokenSource();
+        _changes = cts;
+        _ = Task.Run(() => WatchChangesAsync(client, fileSystem, cts));
+    }
+
+    private void StopChanges()
+    {
+        var cts = _changes;
+        _changes = null;
+        if (cts == null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        catch (ObjectDisposedException)
+        {
+        }
+    }
+
+    private async Task WatchChangesAsync(MegaClient client, CloudFileSystem fileSystem, CancellationTokenSource cts)
+    {
+        try
+        {
+            var cancellationToken = cts.Token;
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                try
+                {
+                    var changed = await client.WaitForChangesAsync(cancellationToken).ConfigureAwait(false);
+                    if (changed && !cancellationToken.IsCancellationRequested)
+                    {
+                        fileSystem.Reload();
+                    }
+                }
+                catch (OperationCanceledException)
+                {
+                    break;
+                }
+                catch (Exception ex)
+                {
+                    Log(Unwrap(ex).Message);
+                    try
+                    {
+                        await Task.Delay(TimeSpan.FromSeconds(5), cancellationToken).ConfigureAwait(false);
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        break;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            cts.Dispose();
         }
     }
 
@@ -472,6 +564,9 @@ public partial class MainWindow : Window
                 Activate();
             });
         });
+        _updateItem = new System.Windows.Forms.ToolStripMenuItem("Update") { Visible = false };
+        _updateItem.Click += (_, _) => Dispatcher.BeginInvoke(new Action(() => _ = UpdateAsync()));
+        menu.Items.Add(_updateItem);
         menu.Items.Add("Unmount", null, (_, _) => Dispatcher.BeginInvoke(new Action(() => _ = UnmountFromTrayAsync())));
         menu.Items.Add("Exit", null, (_, _) => Dispatcher.BeginInvoke(new Action(() => _ = ExitAsync())));
         _trayIcon = LoadTrayIcon();
@@ -515,6 +610,12 @@ public partial class MainWindow : Window
         PasswordInput.IsEnabled = !_busy && !signedIn;
         LetterBox.IsEnabled = !_busy && !_mounted;
         ConnectButton.Content = signedIn ? "Mount" : "Connect and mount";
+        UpdateButton.IsEnabled = !_busy && _available != null;
+        if (_updateItem != null)
+        {
+            _updateItem.Enabled = !_busy && _available != null;
+        }
+
         PaintUploads();
         if (_busy)
         {
@@ -667,17 +768,139 @@ public partial class MainWindow : Window
 
     private string IdleTip()
     {
+        var tip = "NimboMount";
         if (_mounted)
         {
-            return "NimboMount\nMounted at " + (_drive?.MountPoint ?? SelectedLetter() + ":");
+            tip = "NimboMount\nMounted at " + (_drive?.MountPoint ?? SelectedLetter() + ":");
         }
-
-        if (_client != null)
+        else if (_client != null)
         {
-            return "NimboMount\nConnected";
+            tip = "NimboMount\nConnected";
         }
 
-        return "NimboMount";
+        return _updateReady ? tip + "\nAn update is ready" : tip;
+    }
+
+    private async Task CheckForUpdateAsync()
+    {
+        if (_busy || _exit || Interlocked.Exchange(ref _checkingUpdate, 1) == 1)
+        {
+            return;
+        }
+
+        try
+        {
+            _updates ??= new AppUpdater();
+            var release = await _updates.CheckAsync(CancellationToken.None).ConfigureAwait(false);
+            if (release == null || _exit)
+            {
+                return;
+            }
+
+            await Dispatcher.InvokeAsync(() => ShowAvailable(release));
+        }
+        catch (Exception)
+        {
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _checkingUpdate, 0);
+        }
+    }
+
+    private void ShowAvailable(AppRelease release)
+    {
+        if (_exit)
+        {
+            return;
+        }
+
+        _available = release;
+        _updateReady = true;
+        var label = "Version " + ReleaseFeed.Format(release.Version) + " is available";
+        VersionText.Text = label;
+        UpdateButton.Visibility = Visibility.Visible;
+        UpdateButton.IsEnabled = !_busy;
+        if (_updateItem != null)
+        {
+            _updateItem.Visible = true;
+            _updateItem.Enabled = !_busy;
+        }
+
+        if (_announcedUpdate != release.Version)
+        {
+            _announcedUpdate = release.Version;
+            Log(label + ".");
+        }
+
+        PaintUploads();
+    }
+
+    private async void OnUpdate(object sender, RoutedEventArgs e) => await UpdateAsync();
+
+    private async Task UpdateAsync()
+    {
+        if (_busy || _exit || _available == null || _updates == null)
+        {
+            return;
+        }
+
+        ShowInTaskbar = true;
+        Show();
+        WindowState = WindowState.Normal;
+        SetBusy(true);
+        var release = _available;
+        var blocked = false;
+        try
+        {
+            if (_mounted)
+            {
+                SetStatus("Uploading changes before the update...", "#D0D0D0");
+                var unmounted = await UnmountAsync();
+                if (!unmounted)
+                {
+                    blocked = true;
+                    return;
+                }
+            }
+
+            var label = ReleaseFeed.Format(release.Version);
+            VersionText.Text = "Downloading version " + label + "...";
+            var progress = new Progress<double>(fraction =>
+            {
+                var percent = (int)Math.Clamp(Math.Round(fraction * 100), 0, 100);
+                VersionText.Text = "Downloading version " + label + ", " + percent + "%.";
+            });
+            var path = await _updates.DownloadAsync(release, Path.Combine(AppPaths.Directory, "updates"), progress, CancellationToken.None);
+            VersionText.Text = "Starting the setup. NimboMount will close.";
+            Log("Starting the " + label + " setup.");
+            AppUpdater.StartSetup(path);
+            _client?.Dispose();
+            _client = null;
+            _exit = true;
+            Close();
+        }
+        catch (InvalidDataException ex)
+        {
+            Log(ex.Message);
+            VersionText.Text = "Version " + ReleaseFeed.Format(release.Version) + " is available";
+        }
+        catch (Exception ex)
+        {
+            Log(Unwrap(ex).Message);
+            VersionText.Text = "Version " + ReleaseFeed.Format(release.Version) + " is available";
+        }
+        finally
+        {
+            if (!_exit)
+            {
+                SetBusy(false);
+                if (blocked)
+                {
+                    SetStatus("Unmount stopped. An upload still needs to finish.", "#FF8A80");
+                }
+            }
+        }
     }
 
     private static System.Windows.Controls.Grid UploadRow(UploadView view)

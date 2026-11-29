@@ -33,6 +33,11 @@ public sealed class MegaClient : ICloudStore, IDisposable
     private byte[]? _masterKey;
     private BigIntegerPair? _rsa;
     private string? _user;
+    private string? _serverSequence;
+    private bool _changeFeedStale;
+    private readonly HashSet<string> _hidden = new(StringComparer.Ordinal);
+    private readonly HashSet<string> _incomingShares = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, RemoteNode> _unplaced = new(StringComparer.Ordinal);
 
     public MegaClient(Action<string>? log = null)
     {
@@ -183,7 +188,10 @@ public sealed class MegaClient : ICloudStore, IDisposable
         _rsa = rsa;
     }
 
-    public async Task RefreshAsync(CancellationToken cancellationToken)
+    public Task RefreshAsync(CancellationToken cancellationToken) =>
+        RefreshAsync(cancellationToken, report: true);
+
+    private async Task RefreshAsync(CancellationToken cancellationToken, bool report)
     {
         EnsureReady();
         var response = await InvokeAsync(new JsonObject { ["a"] = "f", ["c"] = 1 }, cancellationToken).ConfigureAwait(false);
@@ -195,25 +203,14 @@ public sealed class MegaClient : ICloudStore, IDisposable
         var raw = new List<RemoteNode>();
         foreach (var item in files.EnumerateArray())
         {
-            if (!item.TryGetProperty("h", out var handleValue) || handleValue.GetString() is not { } handle)
+            var node = ReadRemote(item);
+            if (node != null)
             {
-                continue;
+                raw.Add(node);
             }
-
-            raw.Add(new RemoteNode
-            {
-                Handle = handle,
-                ParentHandle = item.TryGetProperty("p", out var parent) ? parent.GetString() : null,
-                Type = item.TryGetProperty("t", out var type) ? type.GetInt32() : 0,
-                Size = item.TryGetProperty("s", out var size) && size.TryGetInt64(out var parsed) ? parsed : 0,
-                Modified = item.TryGetProperty("ts", out var stamp) && stamp.TryGetInt64(out var unix)
-                    ? DateTimeOffset.FromUnixTimeSeconds(unix)
-                    : DateTimeOffset.UnixEpoch,
-                KeyField = item.TryGetProperty("k", out var key) ? key.GetString() : null,
-                AttributeField = item.TryGetProperty("a", out var attributes) ? attributes.GetString() : null,
-                ShareKeyField = item.TryGetProperty("sk", out var share) ? share.GetString() : null,
-            });
         }
+
+        var sequence = ReadSequence(response);
 
         LoadShareKeys(response, raw);
         DecryptNodes(raw);
@@ -221,6 +218,9 @@ public sealed class MegaClient : ICloudStore, IDisposable
         lock (_gate)
         {
             _nodes.Clear();
+            _hidden.Clear();
+            _unplaced.Clear();
+            MarkHidden(raw);
             foreach (var node in visible)
             {
                 _nodes[node.Handle] = node;
@@ -228,6 +228,10 @@ public sealed class MegaClient : ICloudStore, IDisposable
 
             RootHandle = raw.FirstOrDefault(node => node.Type == 2)?.Handle ?? "";
             SkippedItems = raw.Count(node => node.Type is 0 or 1 && !node.Unlocked);
+            if (!string.IsNullOrEmpty(sequence))
+            {
+                _serverSequence = sequence;
+            }
         }
 
         try
@@ -241,6 +245,11 @@ public sealed class MegaClient : ICloudStore, IDisposable
             {
                 TotalBytes = UsedBytes + (50L * 1024 * 1024 * 1024);
             }
+        }
+
+        if (!report)
+        {
+            return;
         }
 
         var filesCount = visible.Count(node => !node.IsDirectory);
@@ -264,6 +273,108 @@ public sealed class MegaClient : ICloudStore, IDisposable
         {
             UsedBytes = usedBytes;
         }
+    }
+
+    // sn is the cursor from the file list. The public client reads it on /wsc.
+    // A full fetch of this account is the slow path, so a rejected cursor must not repeat it.
+    public async Task<bool> WaitForChangesAsync(CancellationToken cancellationToken)
+    {
+        EnsureReady();
+        var cursor = CurrentSequence();
+        if (string.IsNullOrEmpty(cursor))
+        {
+            await RefreshAsync(cancellationToken, report: false).ConfigureAwait(false);
+            if (string.IsNullOrEmpty(CurrentSequence()))
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+            }
+
+            return false;
+        }
+
+        var body = await GetTextAsync(ChangeFeedUrl(cursor, _sid!), cancellationToken).ConfigureAwait(false);
+        if (string.IsNullOrWhiteSpace(body))
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+            return false;
+        }
+
+        return await ConsumeEnvelopeAsync(ReadChangeEnvelope(body), followWait: true, cancellationToken).ConfigureAwait(false);
+    }
+
+    internal void SeedTree(byte[] masterKey, string userHandle, string rootHandle)
+    {
+        _masterKey = masterKey.ToArray();
+        _user = userHandle;
+        _sid = "sid";
+        Email = "test@example.com";
+        RootHandle = rootHandle;
+        lock (_gate)
+        {
+            _nodes.Clear();
+            _hidden.Clear();
+            _unplaced.Clear();
+            _shareKeys.Clear();
+            _incomingShares.Clear();
+            _nodes[rootHandle] = new RemoteNode
+            {
+                Handle = rootHandle,
+                Type = 2,
+                Name = "Cloud Drive",
+                Unlocked = true,
+            };
+            _serverSequence = "seed";
+        }
+    }
+
+    internal readonly record struct ChangeEnvelope(int Code, string? WaitUrl, string? Sequence, JsonElement Packets);
+
+    internal static ChangeEnvelope ReadChangeEnvelope(string body)
+    {
+        JsonElement element;
+        try
+        {
+            element = JsonSerializer.Deserialize<JsonElement>(string.IsNullOrWhiteSpace(body) ? "null" : body);
+        }
+        catch (JsonException)
+        {
+            return new ChangeEnvelope(0, null, null, EmptyArray());
+        }
+
+        if (element.ValueKind == JsonValueKind.Number && element.TryGetInt32(out var code))
+        {
+            return new ChangeEnvelope(code, null, null, EmptyArray());
+        }
+
+        if (element.ValueKind != JsonValueKind.Object)
+        {
+            return new ChangeEnvelope(0, null, null, EmptyArray());
+        }
+
+        var wait = element.TryGetProperty("w", out var waitValue) && waitValue.ValueKind == JsonValueKind.String
+            ? waitValue.GetString()
+            : null;
+        var sequence = ReadSequence(element);
+        var packets = element.TryGetProperty("a", out var actions) && actions.ValueKind == JsonValueKind.Array
+            ? actions.Clone()
+            : EmptyArray();
+        return new ChangeEnvelope(0, wait, sequence, packets);
+    }
+
+    internal bool ApplyAction(JsonElement packet)
+    {
+        if (packet.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        var action = packet.TryGetProperty("a", out var name) ? name.GetString() : null;
+        return action switch
+        {
+            "t" => ApplyTree(packet),
+            "d" => ApplyDelete(packet),
+            _ => false,
+        };
     }
 
     public IReadOnlyList<CloudNode> Snapshot()
@@ -662,29 +773,405 @@ public sealed class MegaClient : ICloudStore, IDisposable
         return url;
     }
 
+    private async Task<bool> ConsumeEnvelopeAsync(ChangeEnvelope envelope, bool followWait, CancellationToken cancellationToken)
+    {
+        if (envelope.Code < 0)
+        {
+            if (envelope.Code is -3 or -4 or -18)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+                return false;
+            }
+
+            // -9 means this cursor is unknown. One quiet reload can replace it.
+            // Repeating that fetch is what filled the activity log every few seconds.
+            if (envelope.Code is -9 && !_changeFeedStale)
+            {
+                _changeFeedStale = true;
+                await RefreshAsync(cancellationToken, report: false).ConfigureAwait(false);
+                return true;
+            }
+
+            if (envelope.Code is -9 or -2)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+                return false;
+            }
+
+            throw MegaException.FromCode(envelope.Code);
+        }
+
+        var changed = false;
+        if (envelope.Packets.ValueKind == JsonValueKind.Array && envelope.Packets.GetArrayLength() > 0)
+        {
+            foreach (var packet in envelope.Packets.EnumerateArray())
+            {
+                changed |= ApplyAction(packet);
+            }
+        }
+
+        if (!string.IsNullOrEmpty(envelope.Sequence))
+        {
+            lock (_gate)
+            {
+                _serverSequence = envelope.Sequence;
+            }
+
+            _changeFeedStale = false;
+        }
+
+        if (changed)
+        {
+            _log?.Invoke("Cloud Drive updated.");
+            return true;
+        }
+
+        if (followWait && !string.IsNullOrEmpty(envelope.WaitUrl))
+        {
+            var waited = await GetTextAsync(envelope.WaitUrl, cancellationToken).ConfigureAwait(false);
+            if (string.IsNullOrWhiteSpace(waited))
+            {
+                return false;
+            }
+
+            return await ConsumeEnvelopeAsync(ReadChangeEnvelope(waited), followWait: false, cancellationToken).ConfigureAwait(false);
+        }
+
+        if (string.IsNullOrEmpty(envelope.Sequence))
+        {
+            await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
+        }
+
+        return false;
+    }
+
+    private async Task<string?> GetTextAsync(string url, CancellationToken cancellationToken)
+    {
+        try
+        {
+            using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            if (response.Content.Headers.ContentLength == 0)
+            {
+                return "";
+            }
+
+            return await response.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false);
+        }
+        catch (TaskCanceledException) when (!cancellationToken.IsCancellationRequested)
+        {
+            return null;
+        }
+    }
+
+    internal static string ChangeFeedUrl(string sequence, string sessionId) =>
+        "https://g.api.mega.co.nz/wsc?v=3&sid=" + Uri.EscapeDataString(sessionId)
+        + "&sn=" + Uri.EscapeDataString(sequence);
+
+    private string CurrentSequence()
+    {
+        lock (_gate)
+        {
+            return _serverSequence ?? "";
+        }
+    }
+
+    private static JsonElement EmptyArray() => JsonSerializer.Deserialize<JsonElement>("[]");
+
+    private static string? ReadSequence(JsonElement element)
+    {
+        if (!element.TryGetProperty("sn", out var sequence))
+        {
+            return null;
+        }
+
+        if (sequence.ValueKind == JsonValueKind.String)
+        {
+            return sequence.GetString();
+        }
+
+        return sequence.ValueKind == JsonValueKind.Number ? sequence.GetRawText() : null;
+    }
+
+    private bool ApplyTree(JsonElement packet)
+    {
+        if (packet.TryGetProperty("ok", out var ownerKeys))
+        {
+            AbsorbShareKeys(ownerKeys);
+        }
+
+        var tree = packet;
+        if (packet.TryGetProperty("t", out var nested) && nested.ValueKind == JsonValueKind.Object)
+        {
+            tree = nested;
+            if (nested.TryGetProperty("ok", out var nestedKeys))
+            {
+                AbsorbShareKeys(nestedKeys);
+            }
+        }
+
+        if (!tree.TryGetProperty("f", out var files) || files.ValueKind != JsonValueKind.Array)
+        {
+            return false;
+        }
+
+        var nodes = new List<RemoteNode>();
+        foreach (var item in files.EnumerateArray())
+        {
+            var node = ReadRemote(item);
+            if (node == null)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(node.ShareKeyField))
+            {
+                RememberShare(node.Handle, node.ShareKeyField);
+            }
+
+            nodes.Add(node);
+        }
+
+        DecryptNodes(nodes);
+        lock (_gate)
+        {
+            var changed = false;
+            foreach (var node in nodes)
+            {
+                changed |= PlaceNode(node);
+            }
+
+            changed |= DrainUnplaced();
+            return changed;
+        }
+    }
+
+    private bool ApplyDelete(JsonElement packet)
+    {
+        if (!packet.TryGetProperty("n", out var target))
+        {
+            return false;
+        }
+
+        var handles = new List<string>();
+        if (target.ValueKind == JsonValueKind.String && target.GetString() is { Length: > 0 } one)
+        {
+            handles.Add(one);
+        }
+        else if (target.ValueKind == JsonValueKind.Array)
+        {
+            foreach (var item in target.EnumerateArray())
+            {
+                if (item.ValueKind == JsonValueKind.String && item.GetString() is { Length: > 0 } handle)
+                {
+                    handles.Add(handle);
+                }
+            }
+        }
+
+        if (handles.Count == 0)
+        {
+            return false;
+        }
+
+        lock (_gate)
+        {
+            var changed = false;
+            foreach (var handle in handles)
+            {
+                _hidden.Remove(handle);
+                _unplaced.Remove(handle);
+                changed |= DropVisible(handle);
+            }
+
+            return changed;
+        }
+    }
+
+    private bool PlaceNode(RemoteNode node)
+    {
+        if (node.Type is 3 or 4)
+        {
+            return Hide(node.Handle);
+        }
+
+        if (node.ParentHandle != null && _hidden.Contains(node.ParentHandle))
+        {
+            return Hide(node.Handle);
+        }
+
+        if (node.Type is not (0 or 1) || !node.Unlocked)
+        {
+            _unplaced.Remove(node.Handle);
+            return false;
+        }
+
+        var parentKnown = !string.IsNullOrEmpty(node.ParentHandle)
+            && (node.ParentHandle == RootHandle || _nodes.ContainsKey(node.ParentHandle));
+        if (!parentKnown)
+        {
+            if (node.Type == 1 && _incomingShares.Contains(node.Handle))
+            {
+                node.DisplayParent = RootHandle;
+            }
+            else
+            {
+                _unplaced[node.Handle] = node;
+                return DropVisible(node.Handle);
+            }
+        }
+
+        return Show(node);
+    }
+
+    private bool DrainUnplaced()
+    {
+        var changed = false;
+        for (var pass = 0; pass < 8 && _unplaced.Count > 0; pass++)
+        {
+            var progress = false;
+            foreach (var node in _unplaced.Values.ToArray())
+            {
+                var parent = node.ParentHandle;
+                var known = !string.IsNullOrEmpty(parent)
+                    && (parent == RootHandle || _nodes.ContainsKey(parent) || _hidden.Contains(parent));
+                var share = node.Type == 1 && node.Unlocked && _incomingShares.Contains(node.Handle);
+                if (!known && !share)
+                {
+                    continue;
+                }
+
+                _unplaced.Remove(node.Handle);
+                changed |= PlaceNode(node);
+                progress = true;
+            }
+
+            if (!progress)
+            {
+                break;
+            }
+        }
+
+        return changed;
+    }
+
+    private bool Show(RemoteNode node)
+    {
+        _unplaced.Remove(node.Handle);
+        _hidden.Remove(node.Handle);
+        if (_nodes.TryGetValue(node.Handle, out var existing)
+            && existing.Type == node.Type
+            && existing.Size == node.Size
+            && string.Equals(existing.Name, node.Name, StringComparison.Ordinal)
+            && string.Equals(ShownParent(existing), ShownParent(node), StringComparison.Ordinal)
+            && KeysEqual(existing.RawKey, node.RawKey))
+        {
+            return false;
+        }
+
+        if (existing != null && (existing.Size != node.Size || !KeysEqual(existing.RawKey, node.RawKey)))
+        {
+            node.DownloadUrl = null;
+            TryDelete(Path.Combine(CacheRoot, node.Handle));
+        }
+        else if (existing != null)
+        {
+            node.DownloadUrl = existing.DownloadUrl;
+            node.DownloadExpires = existing.DownloadExpires;
+        }
+
+        if (node.IsDirectory && node.RawKey != null)
+        {
+            _shareKeys[node.Handle] = node.RawKey.AsSpan(0, 16).ToArray();
+        }
+
+        _nodes[node.Handle] = node;
+        return true;
+    }
+
+    private bool Hide(string handle)
+    {
+        var changed = DropVisible(handle);
+        _hidden.Add(handle);
+        _unplaced.Remove(handle);
+        return changed;
+    }
+
+    private bool DropVisible(string handle)
+    {
+        if (string.IsNullOrEmpty(handle) || handle == RootHandle || !_nodes.ContainsKey(handle))
+        {
+            return false;
+        }
+
+        RemoveTree(handle);
+        return true;
+    }
+
+    private static string ShownParent(RemoteNode node) => node.DisplayParent ?? node.ParentHandle ?? "";
+
+    private static bool KeysEqual(byte[]? left, byte[]? right)
+    {
+        if (left == null || right == null)
+        {
+            return left == null && right == null;
+        }
+
+        return left.AsSpan().SequenceEqual(right);
+    }
+
+    private void MarkHidden(List<RemoteNode> raw)
+    {
+        var byHandle = new Dictionary<string, RemoteNode>(StringComparer.Ordinal);
+        foreach (var node in raw)
+        {
+            byHandle[node.Handle] = node;
+        }
+
+        foreach (var node in raw)
+        {
+            if (node.Type is 3 or 4 || LivesIn(node, byHandle, 3) || LivesIn(node, byHandle, 4))
+            {
+                _hidden.Add(node.Handle);
+            }
+        }
+    }
+
+    private static RemoteNode? ReadRemote(JsonElement item)
+    {
+        if (item.ValueKind != JsonValueKind.Object
+            || !item.TryGetProperty("h", out var handleValue)
+            || handleValue.GetString() is not { Length: > 0 } handle)
+        {
+            return null;
+        }
+
+        return new RemoteNode
+        {
+            Handle = handle,
+            ParentHandle = item.TryGetProperty("p", out var parent) ? parent.GetString() : null,
+            Type = item.TryGetProperty("t", out var type) && type.TryGetInt32(out var parsedType) ? parsedType : 0,
+            Size = item.TryGetProperty("s", out var size) && size.TryGetInt64(out var parsed) ? parsed : 0,
+            Modified = item.TryGetProperty("ts", out var stamp) && stamp.TryGetInt64(out var unix)
+                ? DateTimeOffset.FromUnixTimeSeconds(unix)
+                : DateTimeOffset.UnixEpoch,
+            KeyField = item.TryGetProperty("k", out var key) ? key.GetString() : null,
+            AttributeField = item.TryGetProperty("a", out var attributes) ? attributes.GetString() : null,
+            ShareKeyField = item.TryGetProperty("sk", out var share) ? share.GetString() : null,
+        };
+    }
+
     private void LoadShareKeys(JsonElement response, List<RemoteNode> nodes)
     {
         _shareKeys.Clear();
+        _incomingShares.Clear();
         if (_masterKey == null)
         {
             return;
         }
 
-        if (response.TryGetProperty("ok", out var ownerKeys) && ownerKeys.ValueKind == JsonValueKind.Array)
+        if (response.TryGetProperty("ok", out var ownerKeys))
         {
-            foreach (var item in ownerKeys.EnumerateArray())
-            {
-                if (item.ValueKind != JsonValueKind.Object
-                    || !item.TryGetProperty("h", out var handleValue)
-                    || handleValue.GetString() is not { } handle
-                    || !item.TryGetProperty("k", out var keyValue)
-                    || keyValue.GetString() is not { } keyText)
-                {
-                    continue;
-                }
-
-                RememberShare(handle, keyText);
-            }
+            AbsorbShareKeys(ownerKeys);
         }
 
         foreach (var node in nodes)
@@ -693,6 +1180,28 @@ public sealed class MegaClient : ICloudStore, IDisposable
             {
                 RememberShare(node.Handle, node.ShareKeyField);
             }
+        }
+    }
+
+    private void AbsorbShareKeys(JsonElement ownerKeys)
+    {
+        if (ownerKeys.ValueKind != JsonValueKind.Array || _masterKey == null)
+        {
+            return;
+        }
+
+        foreach (var item in ownerKeys.EnumerateArray())
+        {
+            if (item.ValueKind != JsonValueKind.Object
+                || !item.TryGetProperty("h", out var handleValue)
+                || handleValue.GetString() is not { } handle
+                || !item.TryGetProperty("k", out var keyValue)
+                || keyValue.GetString() is not { } keyText)
+            {
+                continue;
+            }
+
+            RememberShare(handle, keyText);
         }
     }
 
@@ -714,6 +1223,7 @@ public sealed class MegaClient : ICloudStore, IDisposable
             if (plain.Length >= 16 && !plain.AsSpan(0, 16).SequenceEqual(new byte[16]))
             {
                 _shareKeys[handle] = plain[..16];
+                _incomingShares.Add(handle);
             }
         }
         catch (Exception ex) when (ex is FormatException or System.Security.Cryptography.CryptographicException or MegaException)

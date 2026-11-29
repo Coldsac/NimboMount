@@ -198,6 +198,10 @@
         <StackPanel Grid.Row="0" Margin="0,0,0,18">
             <TextBlock Text="NimboMount" FontSize="28" FontWeight="SemiBold"/>
             <TextBlock Text="Your MEGA Cloud Drive, as a drive letter." Foreground="#9A9A9A" Margin="0,4,0,0"/>
+            <DockPanel Margin="0,8,0,0">
+                <Button x:Name="UpdateButton" Content="Update" Style="{StaticResource QuietButton}" Visibility="Collapsed" DockPanel.Dock="Right" Padding="12,4" Margin="12,0,0,0" Click="OnUpdate"/>
+                <TextBlock x:Name="VersionText" Text="Version" Foreground="#9A9A9A" FontSize="12" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"/>
+            </DockPanel>
         </StackPanel>
 
         <Border x:Name="WinFspBanner" Grid.Row="1" Visibility="Collapsed" Background="#3A2A12" CornerRadius="8" Padding="12" Margin="0,0,0,16">

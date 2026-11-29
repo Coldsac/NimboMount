@@ -24,6 +24,7 @@ public sealed class CloudFileSystem : FileSystemBase
     private readonly Entry _root;
     private readonly byte[] _security;
     private string _label = "NimboMount";
+    private Action<NotifyInfo[]>? _notify;
 
     public CloudFileSystem(ICloudStore store, string workDirectory, Action<string>? log = null, Action<UploadSample>? progress = null)
     {
@@ -45,6 +46,8 @@ public sealed class CloudFileSystem : FileSystemBase
         _byHandle[rootHandle] = _root;
         _security = CreateSecurity();
     }
+
+    internal void AttachNotifications(Action<NotifyInfo[]>? notify) => _notify = notify;
 
     public bool HasPendingWork
     {
@@ -71,8 +74,10 @@ public sealed class CloudFileSystem : FileSystemBase
     public void Reload()
     {
         var nodes = _store.Snapshot();
+        NotifyInfo[] notes;
         lock (_tree)
         {
+            var before = Paths();
             var seen = new HashSet<string>(StringComparer.Ordinal);
             foreach (var node in nodes)
             {
@@ -127,7 +132,10 @@ public sealed class CloudFileSystem : FileSystemBase
             }
 
             Rebuild();
+            notes = DescribeChanges(before, Paths());
         }
+
+        Announce(notes);
     }
 
     public void RecoverInterrupted()
@@ -1773,6 +1781,114 @@ public sealed class CloudFileSystem : FileSystemBase
 
             entry = current;
             return current.DeletePending ? STATUS_DELETE_PENDING : STATUS_SUCCESS;
+        }
+    }
+
+    private Dictionary<string, (string Path, bool Directory, long Size, long Ticks)> Paths()
+    {
+        var paths = new Dictionary<string, (string Path, bool Directory, long Size, long Ticks)>(StringComparer.Ordinal);
+        foreach (var entry in _byHandle.Values)
+        {
+            if (ReferenceEquals(entry, _root) || entry.Parent == null)
+            {
+                continue;
+            }
+
+            long size;
+            long ticks;
+            lock (entry.Gate)
+            {
+                size = entry.Size;
+                ticks = entry.Modified.UtcTicks;
+            }
+
+            paths[entry.Handle] = (FullPath(entry), entry.IsDirectory, size, ticks);
+        }
+
+        return paths;
+    }
+
+    private static NotifyInfo[] DescribeChanges(
+        Dictionary<string, (string Path, bool Directory, long Size, long Ticks)> before,
+        Dictionary<string, (string Path, bool Directory, long Size, long Ticks)> after)
+    {
+        var removed = new List<NotifyInfo>();
+        var added = new List<NotifyInfo>();
+        var modified = new List<NotifyInfo>();
+        foreach (var pair in before)
+        {
+            if (!after.ContainsKey(pair.Key))
+            {
+                removed.Add(Change(pair.Value.Path, pair.Value.Directory, NotifyAction.Removed));
+            }
+        }
+
+        foreach (var pair in after)
+        {
+            if (!before.TryGetValue(pair.Key, out var old))
+            {
+                added.Add(Change(pair.Value.Path, pair.Value.Directory, NotifyAction.Added));
+                continue;
+            }
+
+            if (!string.Equals(old.Path, pair.Value.Path, StringComparison.Ordinal))
+            {
+                removed.Add(Change(old.Path, old.Directory, NotifyAction.Removed));
+                added.Add(Change(pair.Value.Path, pair.Value.Directory, NotifyAction.Added));
+                continue;
+            }
+
+            if (old.Size != pair.Value.Size || old.Ticks != pair.Value.Ticks || old.Directory != pair.Value.Directory)
+            {
+                modified.Add(new NotifyInfo
+                {
+                    FileName = pair.Value.Path,
+                    Action = NotifyAction.Modified,
+                    Filter = NotifyFilter.ChangeSize | NotifyFilter.ChangeLastWrite | NotifyFilter.ChangeAttributes | NameFilter(pair.Value.Directory),
+                });
+            }
+        }
+
+        removed.Sort((left, right) => right.FileName.Length.CompareTo(left.FileName.Length));
+        added.Sort((left, right) => left.FileName.Length.CompareTo(right.FileName.Length));
+        var notes = new NotifyInfo[removed.Count + added.Count + modified.Count];
+        removed.CopyTo(notes);
+        added.CopyTo(notes, removed.Count);
+        modified.CopyTo(notes, removed.Count + added.Count);
+        return notes;
+    }
+
+    private static NotifyInfo Change(string path, bool directory, NotifyAction action) => new()
+    {
+        FileName = path,
+        Action = action,
+        Filter = action == NotifyAction.Added
+            ? NameFilter(directory) | NotifyFilter.ChangeSize | NotifyFilter.ChangeLastWrite
+            : NameFilter(directory),
+    };
+
+    private static NotifyFilter NameFilter(bool directory) =>
+        directory ? NotifyFilter.ChangeDirName : NotifyFilter.ChangeFileName;
+
+    private void Announce(NotifyInfo[] notes)
+    {
+        if (notes.Length == 0)
+        {
+            return;
+        }
+
+        var notify = _notify;
+        if (notify == null)
+        {
+            return;
+        }
+
+        try
+        {
+            notify(notes);
+        }
+        catch (Exception)
+        {
         }
     }
 

@@ -413,6 +413,32 @@ public class MountTests
     }
 
     [Fact]
+    public void ReloadShowsAFileAddedToTheStore()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "nimbomount-" + Guid.NewGuid().ToString("n"));
+        Directory.CreateDirectory(root);
+        var store = new MemoryStore();
+        var fileSystem = new CloudFileSystem(store, root);
+        try
+        {
+            fileSystem.Reload();
+            var missing = fileSystem.Open(@"\later.txt", 0, 0, out _, out _, out _, out _);
+            Assert.NotEqual(0, missing);
+            store.AddFile("root", "later.txt", Encoding.UTF8.GetBytes("later"));
+            fileSystem.Reload();
+            var status = fileSystem.Open(@"\later.txt", 0, 0, out var node, out var desc, out var info, out var name);
+            Assert.Equal(0, status);
+            Assert.Equal(@"\later.txt", name);
+            Assert.Equal(5ul, info.FileSize);
+            fileSystem.Close(node, desc);
+        }
+        finally
+        {
+            TryDeleteDirectory(root);
+        }
+    }
+
+    [Fact]
     public async Task MountedDriveReadsWritesAndDeletes()
     {
         Assert.True(DriveHost.WinFspInstalled);

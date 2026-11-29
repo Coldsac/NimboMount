@@ -257,7 +257,97 @@ public class ProtocolTests
         Assert.Equal(-12, named.Code);
     }
 
+    [Fact]
+    public void WebFileAppearsRenamesAndDeletes()
+    {
+        var master = MasterKey();
+        using var client = new MegaClient();
+        client.SeedTree(master, "userhandle1", "root00001");
+        var added = Tree(FileNode(master, "file0001", "root00001", "notes.txt", 12));
+        Assert.True(client.ApplyAction(added));
+        Assert.False(client.ApplyAction(added));
+        var snapshot = client.Snapshot();
+        Assert.Contains(snapshot, node => node.Name == "notes.txt" && node.ParentHandle == "root00001" && node.Size == 12);
+
+        Assert.True(client.ApplyAction(Tree(FileNode(master, "file0001", "root00001", "renamed.txt", 12))));
+        snapshot = client.Snapshot();
+        Assert.Contains(snapshot, node => node.Name == "renamed.txt" && node.Handle == "file0001");
+        Assert.DoesNotContain(snapshot, node => node.Name == "notes.txt");
+
+        Assert.True(client.ApplyAction(Parse("""{"a":"d","n":["file0001"]}""")));
+        Assert.DoesNotContain(client.Snapshot(), node => node.Handle == "file0001");
+    }
+
+    [Fact]
+    public void InboxChildrenStayOffTheDrive()
+    {
+        var master = MasterKey();
+        using var client = new MegaClient();
+        client.SeedTree(master, "userhandle1", "root00001");
+        Assert.True(client.ApplyAction(Tree(FileNode(master, "keep0001", "root00001", "visible.txt", 3))));
+        Assert.False(client.ApplyAction(Tree(
+            FileNode(master, "secret01", "inbox0001", "secret.txt", 9),
+            """{"h":"inbox0001","t":3}""")));
+        var snapshot = client.Snapshot();
+        Assert.Contains(snapshot, node => node.Name == "visible.txt");
+        Assert.DoesNotContain(snapshot, node => node.Name == "secret.txt" || node.Name == "Inbox");
+
+        Assert.True(client.ApplyAction(Tree(FileNode(master, "keep0001", "inbox0001", "visible.txt", 3))));
+        Assert.DoesNotContain(client.Snapshot(), node => node.Name == "visible.txt" || node.Name == "secret.txt");
+    }
+
+    [Fact]
+    public void ChangeEnvelopeReadsCursorWaitAndPackets()
+    {
+        var stale = MegaClient.ReadChangeEnvelope("-9");
+        Assert.Equal(-9, stale.Code);
+        Assert.Equal(0, stale.Packets.GetArrayLength());
+
+        var waiting = MegaClient.ReadChangeEnvelope("""{"w":"https://g.api.mega.co.nz/w/abc"}""");
+        Assert.Equal(0, waiting.Code);
+        Assert.Equal("https://g.api.mega.co.nz/w/abc", waiting.WaitUrl);
+        Assert.Null(waiting.Sequence);
+
+        var ready = MegaClient.ReadChangeEnvelope("""{"sn":"abc","a":[{"a":"u"}]}""");
+        Assert.Equal("abc", ready.Sequence);
+        Assert.Equal(1, ready.Packets.GetArrayLength());
+        Assert.Null(ready.WaitUrl);
+
+        var feed = MegaClient.ChangeFeedUrl("Gt-009Sr-XA", "session/id");
+        Assert.Contains("/wsc?v=3&", feed);
+        Assert.Contains("sn=Gt-009Sr-XA", feed);
+        Assert.Contains("sid=session%2Fid", feed);
+        Assert.DoesNotContain("/sc?id=", feed);
+    }
+
     private static JsonElement Parse(string json) => JsonSerializer.Deserialize<JsonElement>(json);
+
+    private static byte[] MasterKey()
+    {
+        var key = new byte[16];
+        for (var i = 0; i < key.Length; i++)
+        {
+            key[i] = (byte)(i + 1);
+        }
+
+        return key;
+    }
+
+    private static JsonElement Tree(params string[] nodes) =>
+        Parse("{\"a\":\"t\",\"t\":{\"f\":[" + string.Join(",", nodes) + "]}}");
+
+    private static string FileNode(byte[] masterKey, string handle, string parent, string name, long size)
+    {
+        var nodeKey = new byte[32];
+        for (var i = 0; i < nodeKey.Length; i++)
+        {
+            nodeKey[i] = (byte)(i + 9);
+        }
+
+        var attributes = MegaCodec.ToBase64(MegaCrypto.EncryptAttributes(name, MegaCrypto.AttributeKey(nodeKey, folder: false)));
+        var key = MegaCodec.ToBase64(MegaCrypto.AesEcbCrypt(nodeKey, masterKey, encrypt: true));
+        return "{\"h\":\"" + handle + "\",\"p\":\"" + parent + "\",\"t\":0,\"s\":" + size + ",\"a\":\"" + attributes + "\",\"k\":\"" + key + "\"}";
+    }
 
     [Fact]
     public void FolderCreateRequestCarriesANodeHandle()

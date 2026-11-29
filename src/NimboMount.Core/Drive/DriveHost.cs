@@ -1,10 +1,12 @@
 using Fsp;
+using Fsp.Interop;
 
 namespace NimboMount.Drive;
 
 public sealed class DriveHost : IDisposable
 {
     private FileSystemHost? _host;
+    private CloudFileSystem? _mountedSystem;
 
     public static bool WinFspInstalled { get; } = File.Exists(@"C:\Program Files (x86)\WinFsp\bin\winfsp-x64.dll");
 
@@ -59,15 +61,21 @@ public sealed class DriveHost : IDisposable
         }
 
         _host = host;
+        _mountedSystem = fileSystem;
         MountPoint = host.MountPoint();
         if (string.IsNullOrEmpty(MountPoint))
         {
             MountPoint = point + "\\";
         }
+
+        fileSystem.AttachNotifications(Publish);
     }
 
     public void Unmount()
     {
+        var system = _mountedSystem;
+        _mountedSystem = null;
+        system?.AttachNotifications(null);
         var host = Interlocked.Exchange(ref _host, null);
         MountPoint = null;
         if (host == null)
@@ -82,6 +90,41 @@ public sealed class DriveHost : IDisposable
         finally
         {
             host.Dispose();
+        }
+    }
+
+    private void Publish(NotifyInfo[] notes)
+    {
+        var host = _host;
+        if (host == null || notes.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            var started = -1;
+            for (var attempt = 0; attempt < 5 && started < 0; attempt++)
+            {
+                started = host.NotifyBegin(attempt == 0 ? 0u : 40u);
+            }
+
+            if (started < 0)
+            {
+                return;
+            }
+
+            try
+            {
+                host.Notify(notes);
+            }
+            finally
+            {
+                host.NotifyEnd();
+            }
+        }
+        catch (Exception)
+        {
         }
     }
 

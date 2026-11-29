@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Text;
+using System.Text.Json;
 using System.Text.Json.Nodes;
 using NimboMount.Drive;
 using NimboMount.Mega;
@@ -230,6 +231,33 @@ public class ProtocolTests
         Assert.False(string.IsNullOrEmpty(hash));
         Assert.Equal(hash, MegaCrypto.UserHashV1("user@example.com", first));
     }
+
+    [Fact]
+    public void FilePutReadsANodeOutOfAnArray()
+    {
+        var node = new JsonObject { ["h"] = "upload", ["t"] = 0, ["a"] = "attr", ["k"] = "key" };
+        var request = MegaClient.FilePutRequest("ParentHd", node);
+        Assert.Equal("p", request["a"]!.GetValue<string>());
+        Assert.Equal("ParentHd", request["t"]!.GetValue<string>());
+        Assert.False(request.ContainsKey("v"));
+
+        var listed = Parse("""{"f":[{"h":"AbCdEfGh","s":12}]}""");
+        var fromList = MegaClient.ReadCreatedNodeInfo(listed, 9);
+        Assert.Equal("AbCdEfGh", fromList.Handle);
+        Assert.Equal(12, fromList.Size);
+
+        Assert.Equal("NodeHandle", MegaClient.ReadCreatedNodeInfo(Parse("""[{"h":"NodeHandle","t":0,"s":4}]"""), 1).Handle);
+        Assert.Equal("Wrapped99", MegaClient.ReadCreatedNodeInfo(Parse("""["seq",{"f":[{"h":"Wrapped99","s":8}]}]"""), 1).Handle);
+        Assert.Equal("AfterZero", MegaClient.ReadCreatedNodeInfo(Parse("""[0,{"f":[{"h":"AfterZero","t":0}]}]"""), 3).Handle);
+        Assert.Equal("FromFh", MegaClient.ReadCreatedNodeInfo(Parse("""{"fh":["FromFh:file-id"]}"""), 3).Handle);
+
+        var rejected = Assert.Throws<MegaException>(() => MegaClient.ReadCreatedNodeInfo(Parse("[-17]"), 1));
+        Assert.Equal(-17, rejected.Code);
+        var named = Assert.Throws<MegaException>(() => MegaClient.ReadCreatedNodeInfo(Parse("""{"e":[-12]}"""), 1));
+        Assert.Equal(-12, named.Code);
+    }
+
+    private static JsonElement Parse(string json) => JsonSerializer.Deserialize<JsonElement>(json);
 
     [Fact]
     public void FolderCreateRequestCarriesANodeHandle()

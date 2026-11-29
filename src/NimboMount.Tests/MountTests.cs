@@ -346,6 +346,32 @@ public class MountTests
     }
 
     [Fact]
+    public void AFailedPutDoesNotSendTheFileAgain()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "nimbomount-" + Guid.NewGuid().ToString("n"));
+        Directory.CreateDirectory(root);
+        var store = new RejectingPutStore();
+        var fileSystem = new CloudFileSystem(store, root);
+        try
+        {
+            const int size = 200_000;
+            var status = fileSystem.Create(@"\copy.bin", 0, 0, 0, [], 0, out var node, out var desc, out _, out _);
+            Assert.Equal(0, status);
+            status = fileSystem.SetFileSize(node, desc, (ulong)size, false, out _);
+            Assert.Equal(0, status);
+            WriteAt(fileSystem, node, desc, 0, Pattern(size, 7));
+            fileSystem.Cleanup(node, desc, @"\copy.bin", 0);
+            Assert.Equal(1, store.Completes);
+            Assert.Equal(0, store.FullUploads);
+            Assert.DoesNotContain(store.Snapshot(), item => item.Name == "copy.bin");
+        }
+        finally
+        {
+            TryDeleteDirectory(root);
+        }
+    }
+
+    [Fact]
     public void ALargeCopyIsSentInWidePieces()
     {
         var root = Path.Combine(Path.GetTempPath(), "nimbomount-" + Guid.NewGuid().ToString("n"));
@@ -811,6 +837,51 @@ file sealed class SharingStore : MemoryStore
         {
             HResult = unchecked((int)0x80070020),
         };
+    }
+}
+
+file sealed class RejectingPutStore : MemoryStore
+{
+    public int FullUploads;
+
+    public int Completes;
+
+    public override Task<CloudNode> UploadAsync(string parentHandle, string name, string localPlainPath, string? replaceHandle, CancellationToken cancellationToken, Action<long>? onBytesSent = null)
+    {
+        Interlocked.Increment(ref FullUploads);
+        return base.UploadAsync(parentHandle, name, localPlainPath, replaceHandle, cancellationToken, onBytesSent);
+    }
+
+    public override Task<IUploadSession> BeginUploadAsync(long size, CancellationToken cancellationToken)
+    {
+        cancellationToken.ThrowIfCancellationRequested();
+        if (size <= 0 || size > int.MaxValue)
+        {
+            throw new ArgumentOutOfRangeException(nameof(size));
+        }
+
+        UploadStarted?.Invoke(size);
+        return Task.FromResult<IUploadSession>(new Session(this));
+    }
+
+    private sealed class Session(RejectingPutStore store) : IUploadSession
+    {
+        public Task WriteChunkAsync(long offset, ReadOnlyMemory<byte> plaintext, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            return Task.CompletedTask;
+        }
+
+        public Task<CloudNode> CompleteAsync(string parentHandle, string name, string? replaceHandle, CancellationToken cancellationToken)
+        {
+            cancellationToken.ThrowIfCancellationRequested();
+            Interlocked.Increment(ref store.Completes);
+            throw new InvalidOperationException("The requested operation requires an element of type 'Object', but the target element has type 'Array'.");
+        }
+
+        public void Abandon()
+        {
+        }
     }
 }
 

@@ -1402,6 +1402,9 @@ public sealed class CloudFileSystem : FileSystemBase
                             Abandon(entry, sticky: true);
                         }
                     }
+
+                    // The bytes are already on MEGA. Sending the file again is what holds the copy at the last percent.
+                    throw;
                 }
             }
         }

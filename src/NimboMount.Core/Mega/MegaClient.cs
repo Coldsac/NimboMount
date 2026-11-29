@@ -472,7 +472,7 @@ public sealed class MegaClient : ICloudStore, IDisposable
             node["ov"] = replaceHandle;
         }
 
-        var response = await InvokeAsync(PutRequest(parentHandle, node), cancellationToken).ConfigureAwait(false);
+        var response = await InvokeAsync(FilePutRequest(parentHandle, node), cancellationToken).ConfigureAwait(false);
         var created = ReadCreatedNode(response, parentHandle, name, isDirectory: false, length);
         Remember(created, fileKey, folder: false);
         if (!string.IsNullOrEmpty(replaceHandle) && replaceHandle != created.Handle)
@@ -1018,55 +1018,161 @@ public sealed class MegaClient : ICloudStore, IDisposable
 
     private RemoteNode ReadCreatedNode(JsonElement response, string parent, string name, bool isDirectory, long size)
     {
-        string? handle = null;
-        if (response.TryGetProperty("f", out var files) && files.ValueKind == JsonValueKind.Array)
-        {
-            foreach (var item in files.EnumerateArray())
-            {
-                if (item.TryGetProperty("h", out var value) && value.GetString() is { } created)
-                {
-                    handle = created;
-                    if (item.TryGetProperty("s", out var reported) && reported.TryGetInt64(out var reportedSize))
-                    {
-                        size = reportedSize;
-                    }
-
-                    break;
-                }
-            }
-        }
-
-        if (handle == null && response.TryGetProperty("e", out var errors))
-        {
-            var code = NodeError(errors);
-            if (code < 0)
-            {
-                throw MegaException.FromCode(code);
-            }
-        }
-
-        if (handle == null)
-        {
-            throw new MegaException("MEGA created the item but did not return its id.");
-        }
-
+        var created = ReadCreatedNodeInfo(response, size);
         return new RemoteNode
         {
-            Handle = handle,
+            Handle = created.Handle,
             ParentHandle = parent,
             DisplayParent = parent,
             Type = isDirectory ? 1 : 0,
             Name = name,
-            Size = size,
+            Size = created.Size,
             Modified = DateTimeOffset.UtcNow,
             Unlocked = true,
         };
     }
 
-    private static JsonObject PutRequest(string parent, JsonObject node) => new()
+    internal readonly record struct CreatedNodeInfo(string Handle, long Size);
+
+    // A file put can come back as {f:[node]}, as a node array, or as [seqtag, {f:[node]}].
+    // TryGetProperty throws when the element is an array, and that used to fail the close.
+    internal static CreatedNodeInfo ReadCreatedNodeInfo(JsonElement response, long size)
+    {
+        string? handle = null;
+        var error = 0;
+        ReadCreated(response, 0, ref handle, ref size, ref error);
+        if (handle != null)
+        {
+            return new CreatedNodeInfo(handle, size);
+        }
+
+        if (error < 0)
+        {
+            throw MegaException.FromCode(error);
+        }
+
+        throw new MegaException("MEGA created the item but did not return its id.");
+    }
+
+    private static void ReadCreated(JsonElement element, int depth, ref string? handle, ref long size, ref int error)
+    {
+        if (handle != null || depth > 6)
+        {
+            return;
+        }
+
+        switch (element.ValueKind)
+        {
+            case JsonValueKind.Object:
+                if (element.TryGetProperty("f", out var files) && files.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in files.EnumerateArray())
+                    {
+                        if (TakeNode(item, ref handle, ref size, bareHandle: true))
+                        {
+                            return;
+                        }
+                    }
+                }
+
+                if (TakeNode(element, ref handle, ref size, bareHandle: false))
+                {
+                    return;
+                }
+
+                if (element.TryGetProperty("e", out var errors))
+                {
+                    var code = NodeError(errors);
+                    if (code < 0 && error == 0)
+                    {
+                        error = code;
+                    }
+                }
+
+                if (element.TryGetProperty("fh", out var fileHandles) && fileHandles.ValueKind == JsonValueKind.Array)
+                {
+                    foreach (var item in fileHandles.EnumerateArray())
+                    {
+                        if (item.ValueKind != JsonValueKind.String || item.GetString() is not { } text)
+                        {
+                            continue;
+                        }
+
+                        var split = text.IndexOf(':');
+                        if (split > 0)
+                        {
+                            handle = text[..split];
+                            return;
+                        }
+                    }
+                }
+
+                foreach (var property in element.EnumerateObject())
+                {
+                    if (property.Value.ValueKind is JsonValueKind.Object or JsonValueKind.Array)
+                    {
+                        ReadCreated(property.Value, depth + 1, ref handle, ref size, ref error);
+                        if (handle != null)
+                        {
+                            return;
+                        }
+                    }
+                }
+
+                break;
+
+            case JsonValueKind.Array:
+                foreach (var item in element.EnumerateArray())
+                {
+                    ReadCreated(item, depth + 1, ref handle, ref size, ref error);
+                    if (handle != null)
+                    {
+                        return;
+                    }
+                }
+
+                break;
+
+            case JsonValueKind.Number:
+                if (element.TryGetInt32(out var numeric) && numeric < 0 && error == 0)
+                {
+                    error = numeric;
+                }
+
+                break;
+        }
+    }
+
+    private static bool TakeNode(JsonElement item, ref string? handle, ref long size, bool bareHandle)
+    {
+        if (item.ValueKind != JsonValueKind.Object)
+        {
+            return false;
+        }
+
+        if (!item.TryGetProperty("h", out var value) || value.ValueKind != JsonValueKind.String || value.GetString() is not { Length: > 0 } created)
+        {
+            return false;
+        }
+
+        if (!bareHandle && !item.TryGetProperty("t", out _) && !item.TryGetProperty("a", out _) && !item.TryGetProperty("s", out _) && !item.TryGetProperty("k", out _))
+        {
+            return false;
+        }
+
+        handle = created;
+        if (item.TryGetProperty("s", out var reported) && reported.TryGetInt64(out var reportedSize))
+        {
+            size = reportedSize;
+        }
+
+        return true;
+    }
+
+    // Same put as a folder. v makes MEGA return the new file as an array, which the close then failed to read.
+    internal static JsonObject FilePutRequest(string parent, JsonObject node) => new()
     {
         ["a"] = "p",
-        ["v"] = 3,
         ["t"] = parent,
         ["n"] = new JsonArray(node),
     };

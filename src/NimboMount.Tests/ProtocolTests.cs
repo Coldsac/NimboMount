@@ -32,6 +32,39 @@ public class ProtocolTests
     }
 
     [Fact]
+    public void CounterModeUsesTheMegaBlockCounter()
+    {
+        var key = Enumerable.Range(0, 16).Select(value => (byte)value).ToArray();
+        var nonce = Enumerable.Range(0, 8).Select(value => (byte)(value + 3)).ToArray();
+        const long offset = 16 * 300 + 5;
+        var plain = new byte[40];
+        for (var i = 0; i < plain.Length; i++)
+        {
+            plain[i] = (byte)(i + 1);
+        }
+
+        var cipher = plain.ToArray();
+        MegaCrypto.CryptCtr(cipher, key, nonce, offset);
+        for (var i = 0; i < plain.Length; i++)
+        {
+            var index = (offset + i) / 16;
+            var counter = new byte[16];
+            nonce.CopyTo(counter, 0);
+            counter[8] = (byte)(index >> 56);
+            counter[9] = (byte)(index >> 48);
+            counter[10] = (byte)(index >> 40);
+            counter[11] = (byte)(index >> 32);
+            counter[12] = (byte)(index >> 24);
+            counter[13] = (byte)(index >> 16);
+            counter[14] = (byte)(index >> 8);
+            counter[15] = (byte)index;
+            var stream = MegaCrypto.AesEcbCrypt(counter, key, encrypt: true);
+            var expected = (byte)(plain[i] ^ stream[(int)((offset + i) % 16)]);
+            Assert.Equal(expected, cipher[i]);
+        }
+    }
+
+    [Fact]
     public void FileKeyPacksTheMacAndNonce()
     {
         var aes = Enumerable.Range(0, 16).Select(value => (byte)(value + 1)).ToArray();
@@ -108,6 +141,36 @@ public class ProtocolTests
         }
 
         Assert.Equal(MegaCrypto.ChunkMac(data, key, nonce), builder.Finish());
+    }
+
+    [Fact]
+    public void UploadSpanStopsAtTheBytesAlreadyWritten()
+    {
+        Assert.Equal(128 * 1024, MegaCrypto.UploadSpan(0, 300_000, 200 * 1024, MegaCrypto.UploadPostBytes));
+        Assert.Equal(300_000, MegaCrypto.UploadSpan(0, 300_000, 300_000, MegaCrypto.UploadPostBytes));
+        const long big = 64L * 1024 * 1024;
+        var first = MegaCrypto.UploadSpan(0, big, big, MegaCrypto.UploadPostBytes);
+        Assert.InRange(first, MegaCrypto.UploadPostBytes - (1024 * 1024), MegaCrypto.UploadPostBytes);
+        Assert.True(MegaCrypto.CoversWholeChunks(0, first, big));
+        var second = MegaCrypto.UploadSpan(first, big, big, MegaCrypto.UploadPostBytes);
+        Assert.Equal(MegaCrypto.UploadPostBytes, second);
+        Assert.Equal(0, MegaCrypto.UploadSpan(first, big, first, MegaCrypto.UploadPostBytes));
+    }
+
+    [Fact]
+    public void CounterModeFeedsAFastUpload()
+    {
+        var data = new byte[32 * 1024 * 1024];
+        data[0] = 9;
+        data[^1] = 4;
+        var key = Enumerable.Range(0, 16).Select(value => (byte)(value + 1)).ToArray();
+        var nonce = new byte[] { 1, 2, 3, 4, 5, 6, 7, 8 };
+        var started = Stopwatch.GetTimestamp();
+        MegaCrypto.CryptCtr(data, key, nonce, 0);
+        MegaCrypto.ChunkMac(data, key, nonce);
+        var seconds = (Stopwatch.GetTimestamp() - started) / (double)Stopwatch.Frequency;
+        var megabytesPerSecond = data.Length / 1024d / 1024d / seconds;
+        Assert.True(megabytesPerSecond >= 200, megabytesPerSecond.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture));
     }
 
     [Fact]

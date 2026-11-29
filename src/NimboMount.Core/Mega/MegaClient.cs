@@ -1,6 +1,7 @@
 using System.Globalization;
 using System.Net;
 using System.Net.Http.Headers;
+using System.Net.Sockets;
 using System.Numerics;
 using System.Text;
 using System.Text.Json;
@@ -40,6 +41,9 @@ public sealed class MegaClient : ICloudStore, IDisposable
         {
             AutomaticDecompression = DecompressionMethods.All,
             PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+            MaxConnectionsPerServer = MegaCrypto.UploadConnections + 2,
+            EnableMultipleHttp2Connections = true,
+            ConnectCallback = ConnectFast,
         };
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(8) };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("NimboMount/1.0");
@@ -357,42 +361,18 @@ public sealed class MegaClient : ICloudStore, IDisposable
         var length = new FileInfo(plainPath).Length;
         var aesKey = MegaCrypto.Random(16);
         var nonce = MegaCrypto.Random(8);
-        var cipherPath = plainPath + "." + Guid.NewGuid().ToString("n") + ".cipher";
-        try
+        if (length <= 0)
         {
-            await using var input = FileRetry.Open(plainPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.SequentialScan);
-            await using var output = FileRetry.Open(
-                cipherPath,
-                FileMode.CreateNew,
-                FileAccess.ReadWrite,
-                FileShare.Read,
-                FileOptions.SequentialScan | FileOptions.DeleteOnClose);
-            var buffer = new byte[1024 * 1024];
-            long offset = 0;
-            while (true)
-            {
-                var read = await input.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-                if (read == 0)
-                {
-                    break;
-                }
-
-                MegaCrypto.CryptCtr(buffer.AsSpan(0, read), aesKey, nonce, offset);
-                await output.WriteAsync(buffer.AsMemory(0, read), cancellationToken).ConfigureAwait(false);
-                offset += read;
-            }
-
-            output.Position = 0;
-            var mac = MegaCrypto.ChunkMac(output, aesKey, nonce);
-            output.Position = 0;
-            var fileKey = MegaCrypto.PackFileKey(aesKey, nonce, mac);
-            var handle = await PostFileAsync(output, length, cancellationToken, onBytesSent).ConfigureAwait(false);
+            var handle = await PostEmptyAsync(cancellationToken).ConfigureAwait(false);
+            var fileKey = MegaCrypto.PackFileKey(aesKey, nonce, MegaCrypto.ChunkMac(ReadOnlySpan<byte>.Empty, aesKey, nonce));
+            onBytesSent?.Invoke(0);
             return await PublishFileAsync(parentHandle, name, replaceHandle, length, handle, aesKey, fileKey, cancellationToken).ConfigureAwait(false);
         }
-        finally
-        {
-            TryDelete(cipherPath);
-        }
+
+        var url = await RequestUploadUrlAsync(length, cancellationToken).ConfigureAwait(false);
+        var session = new StreamingUpload(this, length, url, aesKey, nonce);
+        await session.SendAllAsync(plainPath, onBytesSent, cancellationToken).ConfigureAwait(false);
+        return await session.CompleteAsync(parentHandle, name, replaceHandle, cancellationToken).ConfigureAwait(false);
     }
 
     public async Task RenameAsync(string handle, string name, CancellationToken cancellationToken)
@@ -522,29 +502,52 @@ public sealed class MegaClient : ICloudStore, IDisposable
         return url;
     }
 
-    private async Task<string> PostFileAsync(Stream cipher, long length, CancellationToken cancellationToken, Action<long>? onBytesSent = null)
+    private async Task<string> PostEmptyAsync(CancellationToken cancellationToken)
     {
-        var url = await RequestUploadUrlAsync(length, cancellationToken).ConfigureAwait(false);
-        cipher.Position = 0;
-        using var reported = new ReportingStream(cipher, length, onBytesSent);
-        using var content = new StreamContent(reported);
+        var url = await RequestUploadUrlAsync(0, cancellationToken).ConfigureAwait(false);
+        using var content = new ByteArrayContent([]);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-        using var posted = await _http.PostAsync(url.TrimEnd('/') + "/0", content, cancellationToken).ConfigureAwait(false);
+        using var request = new HttpRequestMessage(HttpMethod.Post, url.TrimEnd('/') + "/0") { Content = content };
+        request.Headers.ExpectContinue = false;
+        using var posted = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         var body = (await posted.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)).Trim();
         return ReadCompletion(body, posted.IsSuccessStatusCode, finalChunk: true)
             ?? throw new MegaException("MEGA did not accept the upload.");
     }
 
-    private async Task<string?> PostChunkAsync(string url, long offset, byte[] cipher, bool finalChunk, CancellationToken cancellationToken)
+    private async Task<string?> PostChunkAsync(string url, long offset, byte[] cipher, CancellationToken cancellationToken)
     {
         using var content = new ByteArrayContent(cipher);
         content.Headers.ContentType = new MediaTypeHeaderValue("application/octet-stream");
-        using var posted = await _http.PostAsync(
-            url.TrimEnd('/') + "/" + offset.ToString(CultureInfo.InvariantCulture),
-            content,
-            cancellationToken).ConfigureAwait(false);
+        using var request = new HttpRequestMessage(
+            HttpMethod.Post,
+            url.TrimEnd('/') + "/" + offset.ToString(CultureInfo.InvariantCulture))
+        {
+            Content = content,
+        };
+        request.Headers.ExpectContinue = false;
+        using var posted = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
         var body = (await posted.Content.ReadAsStringAsync(cancellationToken).ConfigureAwait(false)).Trim();
-        return ReadCompletion(body, posted.IsSuccessStatusCode, finalChunk);
+        return ReadCompletion(body, posted.IsSuccessStatusCode, finalChunk: false);
+    }
+
+    private static async ValueTask<Stream> ConnectFast(SocketsHttpConnectionContext context, CancellationToken cancellationToken)
+    {
+        var socket = new Socket(AddressFamily.InterNetworkV6, SocketType.Stream, ProtocolType.Tcp)
+        {
+            DualMode = true,
+            NoDelay = true,
+        };
+        try
+        {
+            await socket.ConnectAsync(context.DnsEndPoint, cancellationToken).ConfigureAwait(false);
+            return new NetworkStream(socket, ownsSocket: true);
+        }
+        catch
+        {
+            socket.Dispose();
+            throw;
+        }
     }
 
     private static string? ReadCompletion(string body, bool httpOk, bool finalChunk)
@@ -1274,95 +1277,6 @@ public sealed class MegaClient : ICloudStore, IDisposable
 
     private readonly record struct BigIntegerPair(System.Numerics.BigInteger Exponent, System.Numerics.BigInteger Modulus);
 
-    private sealed class ReportingStream : Stream
-    {
-        private readonly Stream _inner;
-        private readonly long _length;
-        private readonly Action<long>? _report;
-        private long _counted;
-        private long _reported;
-
-        public ReportingStream(Stream inner, long length, Action<long>? report)
-        {
-            _inner = inner;
-            _length = length;
-            _report = report;
-        }
-
-        public override bool CanRead => _inner.CanRead;
-
-        public override bool CanSeek => _inner.CanSeek;
-
-        public override bool CanWrite => false;
-
-        public override long Length => _inner.Length;
-
-        public override long Position
-        {
-            get => _inner.Position;
-            set => _inner.Position = value;
-        }
-
-        public override void Flush() => _inner.Flush();
-
-        public override long Seek(long offset, SeekOrigin origin) => _inner.Seek(offset, origin);
-
-        public override void SetLength(long value) => throw new NotSupportedException();
-
-        public override void Write(byte[] buffer, int offset, int count) => throw new NotSupportedException();
-
-        public override int Read(byte[] buffer, int offset, int count)
-        {
-            var read = _inner.Read(buffer, offset, count);
-            Count(read);
-            return read;
-        }
-
-        public override int Read(Span<byte> buffer)
-        {
-            var read = _inner.Read(buffer);
-            Count(read);
-            return read;
-        }
-
-        public override async ValueTask<int> ReadAsync(Memory<byte> buffer, CancellationToken cancellationToken = default)
-        {
-            var read = await _inner.ReadAsync(buffer, cancellationToken).ConfigureAwait(false);
-            Count(read);
-            return read;
-        }
-
-        public override Task<int> ReadAsync(byte[] buffer, int offset, int count, CancellationToken cancellationToken)
-        {
-            return ReadAsync(buffer.AsMemory(offset, count), cancellationToken).AsTask();
-        }
-
-        protected override void Dispose(bool disposing)
-        {
-            if (disposing)
-            {
-                _inner.Dispose();
-            }
-
-            base.Dispose(disposing);
-        }
-
-        private void Count(int read)
-        {
-            if (read <= 0 || _report == null)
-            {
-                return;
-            }
-
-            _counted += read;
-            if (_counted - _reported >= 256 * 1024 || _counted == _length)
-            {
-                _reported = _counted;
-                _report(_counted);
-            }
-        }
-    }
-
     private sealed class StreamingUpload : IUploadSession
     {
         private readonly MegaClient _client;
@@ -1387,16 +1301,65 @@ public sealed class MegaClient : ICloudStore, IDisposable
             _mac = new MegaCrypto.ChunkMacBuilder(aesKey, nonce);
         }
 
+        public async Task SendAllAsync(string plainPath, Action<long>? onBytesSent, CancellationToken cancellationToken)
+        {
+            await using var input = FileRetry.Open(plainPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, FileOptions.SequentialScan);
+            var inFlight = new List<(int Length, Task Task)>();
+            long offset = 0;
+            long reported = 0;
+            try
+            {
+                while (offset < _size || inFlight.Count > 0)
+                {
+                    while (inFlight.Count < MegaCrypto.UploadConnections && offset < _size)
+                    {
+                        var length = MegaCrypto.UploadSpan(offset, _size, _size, MegaCrypto.UploadPostBytes);
+                        if (length <= 0)
+                        {
+                            break;
+                        }
+
+                        var plain = new byte[length];
+                        input.Position = offset;
+                        await input.ReadExactlyAsync(plain, cancellationToken).ConfigureAwait(false);
+                        var task = WriteChunkAsync(offset, plain, cancellationToken);
+                        inFlight.Add((length, task));
+                        offset += length;
+                    }
+
+                    if (inFlight.Count == 0)
+                    {
+                        break;
+                    }
+
+                    var doneTask = await Task.WhenAny(inFlight.Select(item => item.Task)).ConfigureAwait(false);
+                    var index = inFlight.FindIndex(item => item.Task == doneTask);
+                    var done = inFlight[index];
+                    inFlight.RemoveAt(index);
+                    await done.Task.ConfigureAwait(false);
+                    reported += done.Length;
+                    onBytesSent?.Invoke(reported);
+                }
+            }
+            finally
+            {
+                foreach (var pending in inFlight)
+                {
+                    try
+                    {
+                        await pending.Task.ConfigureAwait(false);
+                    }
+                    catch (Exception)
+                    {
+                    }
+                }
+            }
+        }
+
         public async Task WriteChunkAsync(long offset, ReadOnlyMemory<byte> plaintext, CancellationToken cancellationToken)
         {
             var length = plaintext.Length;
-            var full = MegaCrypto.ChunkSizeAt(offset);
-            var last = offset + length == _size;
-            if (length <= 0 || length > full || (!last && length != full))
-            {
-                throw new MegaException("Upload chunk is not on a MEGA boundary.");
-            }
-
+            byte[] cipher;
             lock (_gate)
             {
                 if (_abandoned || _completed)
@@ -1404,15 +1367,26 @@ public sealed class MegaClient : ICloudStore, IDisposable
                     throw new MegaException("The upload was cancelled.");
                 }
 
-                if (offset != _next)
+                if (offset != _next || !MegaCrypto.CoversWholeChunks(offset, length, _size))
                 {
-                    throw new MegaException("Upload chunk is out of order.");
+                    throw new MegaException("Upload chunk is not on a MEGA boundary.");
                 }
+
+                cipher = plaintext.ToArray();
+                MegaCrypto.CryptCtr(cipher, _aesKey, _nonce, offset);
+                long cursor = offset;
+                var end = offset + length;
+                while (cursor < end)
+                {
+                    var chunk = MegaCrypto.ChunkLength(cursor, _size);
+                    _mac.Add(cipher.AsSpan((int)(cursor - offset), chunk));
+                    cursor += chunk;
+                }
+
+                _next = end;
             }
 
-            var cipher = plaintext.ToArray();
-            MegaCrypto.CryptCtr(cipher, _aesKey, _nonce, offset);
-            var handle = await _client.PostChunkAsync(_url, offset, cipher, last, cancellationToken).ConfigureAwait(false);
+            var handle = await _client.PostChunkAsync(_url, offset, cipher, cancellationToken).ConfigureAwait(false);
             lock (_gate)
             {
                 if (_abandoned || _completed)
@@ -1420,8 +1394,6 @@ public sealed class MegaClient : ICloudStore, IDisposable
                     throw new MegaException("The upload was cancelled.");
                 }
 
-                _mac.Add(cipher);
-                _next = offset + length;
                 if (!string.IsNullOrEmpty(handle))
                 {
                     _completion = handle;

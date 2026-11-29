@@ -2,6 +2,7 @@ using System.Runtime.InteropServices;
 using System.Text;
 using System.Text.Json;
 using NimboMount.Drive;
+using NimboMount.Mega;
 using Xunit;
 
 namespace NimboMount.Tests;
@@ -325,7 +326,7 @@ public class MountTests
             Assert.Equal(0, status);
             var body = Pattern(size, 3);
             WriteAt(fileSystem, node, desc, 0, body);
-            Assert.Equal(128 * 1024, await first.Task.WaitAsync(TimeSpan.FromSeconds(5)));
+            Assert.Equal(size, await first.Task.WaitAsync(TimeSpan.FromSeconds(5)));
             var rewritten = new byte[32];
             Array.Fill(rewritten, (byte)0x5A);
             WriteAt(fileSystem, node, desc, 0, rewritten);
@@ -337,6 +338,47 @@ public class MountTests
             rewritten.CopyTo(body, 0);
             Assert.Equal(body, back);
             Assert.Equal(1, store.FullUploads);
+        }
+        finally
+        {
+            TryDeleteDirectory(root);
+        }
+    }
+
+    [Fact]
+    public void ALargeCopyIsSentInWidePieces()
+    {
+        var root = Path.Combine(Path.GetTempPath(), "nimbomount-" + Guid.NewGuid().ToString("n"));
+        Directory.CreateDirectory(root);
+        var store = new MemoryStore();
+        var lengths = new List<int>();
+        store.ChunkAccepted = (_, length) =>
+        {
+            lock (lengths)
+            {
+                lengths.Add(length);
+            }
+        };
+        var fileSystem = new CloudFileSystem(store, root);
+        try
+        {
+            const int size = 20 * 1024 * 1024;
+            var status = fileSystem.Create(@"\copy.bin", 0, 0, 0, [], 0, out var node, out var desc, out _, out _);
+            Assert.Equal(0, status);
+            status = fileSystem.SetFileSize(node, desc, (ulong)size, false, out _);
+            Assert.Equal(0, status);
+            WriteAt(fileSystem, node, desc, 0, new byte[size]);
+            fileSystem.Cleanup(node, desc, @"\copy.bin", 0);
+            int[] sent;
+            lock (lengths)
+            {
+                sent = lengths.ToArray();
+            }
+
+            Assert.Equal(size, sent.Sum());
+            Assert.True(sent[0] > 1024 * 1024);
+            Assert.All(sent, length => Assert.InRange(length, 1, MegaCrypto.UploadPostBytes));
+            Assert.Contains(store.Snapshot(), item => item.Name == "copy.bin" && item.Size == size);
         }
         finally
         {

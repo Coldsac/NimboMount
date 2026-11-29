@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Numerics;
 using System.Security.Cryptography;
 using System.Text;
@@ -218,34 +219,56 @@ internal static class MegaCrypto
 
     public static void CryptCtr(Span<byte> data, byte[] aesKey, byte[] nonce, long offset)
     {
+        if (data.Length == 0)
+        {
+            return;
+        }
+
         using var aes = CreateAes();
         aes.Key = aesKey;
-        aes.IV = new byte[16];
-        using var encryptor = aes.CreateEncryptor();
-        Span<byte> counter = stackalloc byte[16];
-        Span<byte> stream = stackalloc byte[16];
-        var counterBytes = new byte[16];
-        var streamBytes = new byte[16];
-        nonce.AsSpan(0, 8).CopyTo(counter);
-        var index = offset / 16;
-        var skip = (int)(offset % 16);
-        var position = 0;
-        while (position < data.Length)
+        const int blocksPerPass = 4096;
+        var counters = ArrayPool<byte>.Shared.Rent(blocksPerPass * 16);
+        var keystream = ArrayPool<byte>.Shared.Rent(blocksPerPass * 16);
+        try
         {
-            WriteU64(counter[8..], (ulong)index);
-            counter.CopyTo(counterBytes);
-            encryptor.TransformBlock(counterBytes, 0, 16, streamBytes, 0);
-            streamBytes.CopyTo(stream);
-            var available = 16 - skip;
-            var count = Math.Min(available, data.Length - position);
-            for (var i = 0; i < count; i++)
+            var index = offset / 16;
+            var skip = (int)(offset % 16);
+            var position = 0;
+            while (position < data.Length)
             {
-                data[position + i] ^= stream[skip + i];
-            }
+                var bytesNeeded = data.Length - position + skip;
+                var blocks = (bytesNeeded + 15) / 16;
+                if (blocks > blocksPerPass)
+                {
+                    blocks = blocksPerPass;
+                }
 
-            position += count;
-            skip = 0;
-            index++;
+                var produced = blocks * 16;
+                for (var i = 0; i < blocks; i++)
+                {
+                    var block = counters.AsSpan(i * 16, 16);
+                    nonce.AsSpan(0, 8).CopyTo(block);
+                    WriteU64(block[8..], (ulong)(index + i));
+                }
+
+                aes.EncryptEcb(counters.AsSpan(0, produced), keystream.AsSpan(0, produced), PaddingMode.None);
+                var count = Math.Min(produced - skip, data.Length - position);
+                var stream = keystream.AsSpan(skip, count);
+                var target = data.Slice(position, count);
+                for (var i = 0; i < count; i++)
+                {
+                    target[i] ^= stream[i];
+                }
+
+                position += count;
+                index += blocks;
+                skip = 0;
+            }
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(counters);
+            ArrayPool<byte>.Shared.Return(keystream);
         }
     }
 
@@ -269,6 +292,12 @@ internal static class MegaCrypto
 
         return CondenseMac(fileMac);
     }
+
+    // Six connections and 16 MiB bodies are enough to fill a link of about 200 MB/s.
+    // Each body still starts and ends on a MEGA chunk boundary.
+    public const int UploadConnections = 6;
+
+    public const int UploadPostBytes = 16 * 1024 * 1024;
 
     // Chunk i is min(1 MiB, (i + 1) * 128 KiB). A POST has to start and end on one of these boundaries.
     public static int ChunkSizeAt(long offset)
@@ -311,6 +340,72 @@ internal static class MegaCrypto
         }
 
         return (int)Math.Min(ChunkSizeAt(offset), remain);
+    }
+
+    public static int UploadSpan(long offset, long fileSize, long availableEnd, int maxBytes)
+    {
+        if (offset < 0 || fileSize < 0 || maxBytes <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(offset));
+        }
+
+        if (availableEnd > fileSize)
+        {
+            availableEnd = fileSize;
+        }
+
+        if (offset >= availableEnd || offset >= fileSize)
+        {
+            return 0;
+        }
+
+        var taken = 0;
+        var cursor = offset;
+        while (cursor < availableEnd && cursor < fileSize)
+        {
+            var chunk = ChunkLength(cursor, fileSize);
+            if (chunk <= 0 || cursor + chunk > availableEnd)
+            {
+                break;
+            }
+
+            if (taken > 0 && taken + chunk > maxBytes)
+            {
+                break;
+            }
+
+            taken += chunk;
+            cursor += chunk;
+            if (taken >= maxBytes)
+            {
+                break;
+            }
+        }
+
+        return taken;
+    }
+
+    public static bool CoversWholeChunks(long offset, int length, long fileSize)
+    {
+        if (length <= 0 || offset < 0 || offset > fileSize || length > fileSize - offset)
+        {
+            return false;
+        }
+
+        long cursor = offset;
+        var end = offset + length;
+        while (cursor < end)
+        {
+            var chunk = ChunkLength(cursor, fileSize);
+            if (chunk <= 0 || cursor + chunk > end)
+            {
+                return false;
+            }
+
+            cursor += chunk;
+        }
+
+        return true;
     }
 
     public sealed class ChunkMacBuilder

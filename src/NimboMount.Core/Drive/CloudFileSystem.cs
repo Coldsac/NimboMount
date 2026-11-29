@@ -1103,6 +1103,7 @@ public sealed class CloudFileSystem : FileSystemBase
 
     private void PumpLive(Entry entry, LiveUpload live)
     {
+        var inFlight = new List<PendingPost>();
         try
         {
             var session = Wait(_store.BeginUploadAsync(live.Target, live.Cancel.Token));
@@ -1120,72 +1121,77 @@ public sealed class CloudFileSystem : FileSystemBase
             }
 
             _log?.Invoke($"Uploading {name}.");
+            long queued = 0;
             while (true)
             {
-                byte[]? plain = null;
-                long sent = 0;
-                lock (entry.Gate)
-                {
-                    if (live.Abandoned || entry.Live != live || live.Sent >= live.Target)
-                    {
-                        return;
-                    }
-
-                    var length = MegaCrypto.ChunkLength(live.Sent, live.Target);
-                    if (length <= 0)
-                    {
-                        return;
-                    }
-
-                    if (ChunkIsReady(entry, live))
-                    {
-                        if (string.IsNullOrEmpty(entry.StagingPath))
-                        {
-                            Abandon(entry, sticky: true);
-                            return;
-                        }
-
-                        sent = live.Sent;
-                        live.Reserved = sent + length;
-                        plain = new byte[length];
-                        using var stream = new FileStream(entry.StagingPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 4096, FileOptions.SequentialScan);
-                        stream.Position = sent;
-                        stream.ReadExactly(plain);
-                    }
-                }
-
-                if (plain == null)
-                {
-                    live.Signal.Reset();
-                    var proceed = false;
-                    lock (entry.Gate)
-                    {
-                        proceed = live.Abandoned || entry.Live != live || ChunkIsReady(entry, live);
-                    }
-
-                    if (!proceed)
-                    {
-                        live.Signal.Wait(TimeSpan.FromSeconds(2));
-                    }
-
-                    continue;
-                }
-
-                Wait(session.WriteChunkAsync(sent, plain, live.Cancel.Token));
-                string? id = null;
-                var reportName = "";
-                long sentNow = 0;
                 lock (entry.Gate)
                 {
                     if (live.Abandoned || entry.Live != live)
                     {
-                        return;
+                        live.Cancel.Cancel();
+                        break;
+                    }
+                }
+
+                while (inFlight.Count < MegaCrypto.UploadConnections)
+                {
+                    if (!TryTakeSpan(entry, live, ref queued, out var plain, out var spanOffset))
+                    {
+                        break;
                     }
 
-                    live.Sent = sent + plain.Length;
+                    lock (entry.Gate)
+                    {
+                        if (live.Abandoned || entry.Live != live)
+                        {
+                            live.Cancel.Cancel();
+                            break;
+                        }
+                    }
+
+                    var task = session.WriteChunkAsync(spanOffset, plain, live.Cancel.Token);
+                    inFlight.Add(new PendingPost(plain.Length, task));
+                }
+
+                if (inFlight.Count == 0)
+                {
+                    lock (entry.Gate)
+                    {
+                        if (live.Abandoned || entry.Live != live || queued >= live.Target)
+                        {
+                            break;
+                        }
+                    }
+
+                    WaitForBytes(entry, live, queued);
+                    continue;
+                }
+
+                var timeout = queued < live.Target ? 200 : Timeout.Infinite;
+                var finished = Task.WaitAny(inFlight.Select(item => item.Task).ToArray(), timeout, live.Cancel.Token);
+                if (finished < 0)
+                {
+                    continue;
+                }
+
+                var done = inFlight[finished];
+                inFlight.RemoveAt(finished);
+                Wait(done.Task);
+                string? id;
+                var reportName = "";
+                long sentNow;
+                lock (entry.Gate)
+                {
+                    if (live.Abandoned || entry.Live != live)
+                    {
+                        live.Cancel.Cancel();
+                        break;
+                    }
+
+                    live.Sent += done.Length;
+                    sentNow = live.Sent;
                     id = entry.StagingPath ?? entry.Handle;
                     reportName = entry.RemoteName;
-                    sentNow = live.Sent;
                 }
 
                 Report(id, reportName, sentNow, live.Target, true);
@@ -1193,6 +1199,14 @@ public sealed class CloudFileSystem : FileSystemBase
         }
         catch (Exception ex)
         {
+            try
+            {
+                live.Cancel.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+
             lock (entry.Gate)
             {
                 if (live.Abandoned || entry.Live != live)
@@ -1206,25 +1220,74 @@ public sealed class CloudFileSystem : FileSystemBase
         }
         finally
         {
+            foreach (var pending in inFlight)
+            {
+                try
+                {
+                    Wait(pending.Task);
+                }
+                catch (Exception)
+                {
+                }
+            }
+
             live.DisposeSignals();
         }
     }
 
-    private static bool ChunkIsReady(Entry entry, LiveUpload live)
+    private bool TryTakeSpan(Entry entry, LiveUpload live, ref long queued, out byte[] plain, out long offset)
     {
-        if (live.Sent >= live.Target)
+        plain = [];
+        offset = 0;
+        string path;
+        int length;
+        lock (entry.Gate)
         {
-            return true;
+            if (live.Abandoned || entry.Live != live)
+            {
+                return false;
+            }
+
+            var covered = live.Closed ? live.Target : Math.Min(entry.Written, live.Target);
+            length = MegaCrypto.UploadSpan(queued, live.Target, covered, MegaCrypto.UploadPostBytes);
+            if (length <= 0)
+            {
+                return false;
+            }
+
+            if (string.IsNullOrEmpty(entry.StagingPath))
+            {
+                Abandon(entry, sticky: true);
+                return false;
+            }
+
+            path = entry.StagingPath;
+            offset = queued;
+            live.Reserved = offset + length;
+            queued += length;
         }
 
-        var length = MegaCrypto.ChunkLength(live.Sent, live.Target);
-        if (length <= 0)
+        plain = new byte[length];
+        using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite, 1024 * 1024, FileOptions.SequentialScan);
+        stream.Position = offset;
+        stream.ReadExactly(plain);
+        return true;
+    }
+
+    private static void WaitForBytes(Entry entry, LiveUpload live, long queued)
+    {
+        live.Signal.Reset();
+        var proceed = false;
+        lock (entry.Gate)
         {
-            return true;
+            var covered = live.Closed ? live.Target : Math.Min(entry.Written, live.Target);
+            proceed = live.Abandoned || entry.Live != live || MegaCrypto.UploadSpan(queued, live.Target, covered, MegaCrypto.UploadPostBytes) > 0;
         }
 
-        var covered = live.Closed ? live.Target : Math.Min(entry.Written, live.Target);
-        return live.Sent + length == live.Target ? covered >= live.Target : covered >= live.Sent + length;
+        if (!proceed)
+        {
+            live.Signal.Wait(TimeSpan.FromSeconds(2), live.Cancel.Token);
+        }
     }
 
     private void NoteWrite(Entry entry, long offset, long end)
@@ -2107,6 +2170,8 @@ public sealed class CloudFileSystem : FileSystemBase
         descriptor.GetBinaryForm(bytes, 0);
         return bytes;
     }
+
+    private readonly record struct PendingPost(int Length, Task Task);
 
     private sealed class LiveUpload
     {

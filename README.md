@@ -79,7 +79,7 @@ The root of the volume is your Cloud Drive. Inbox and Rubbish Bin stay hidden. S
 | Action | What happens |
 | --- | --- |
 | Open a file | The piece you read is downloaded, decrypted, and cached. |
-| Save a file | The upload starts while the file is copied. MEGA receives the file when the copy closes. |
+| Save a file | The upload starts while the file is copied. A large file is sent on several connections at once. MEGA receives the file when the copy closes. |
 | New folder | The folder is created in the cloud immediately. |
 | Rename or delete | The change is sent to MEGA. |
 

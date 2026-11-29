@@ -275,7 +275,7 @@ public sealed class MegaClient : ICloudStore, IDisposable
         }
     }
 
-    // sn is the cursor from the file list. The public client reads it on /wsc.
+    // sn is the cursor from the file list. The feed is a POST to /sc. A GET to /wsc is refused.
     // A full fetch of this account is the slow path, so a rejected cursor must not repeat it.
     public async Task<bool> WaitForChangesAsync(CancellationToken cancellationToken)
     {
@@ -292,7 +292,7 @@ public sealed class MegaClient : ICloudStore, IDisposable
             return false;
         }
 
-        var body = await GetTextAsync(ChangeFeedUrl(cursor, _sid!), cancellationToken).ConfigureAwait(false);
+        var body = await PostTextAsync(ChangeFeedUrl(cursor, _sid!), cancellationToken).ConfigureAwait(false);
         if (string.IsNullOrWhiteSpace(body))
         {
             await Task.Delay(TimeSpan.FromSeconds(1), cancellationToken).ConfigureAwait(false);
@@ -783,6 +783,20 @@ public sealed class MegaClient : ICloudStore, IDisposable
                 return false;
             }
 
+            // -11 on this feed is the session being refused by the wrong channel.
+            // Say so once, then wait. A full reload does not change the answer.
+            if (envelope.Code is -11)
+            {
+                if (!_changeFeedStale)
+                {
+                    _changeFeedStale = true;
+                    _log?.Invoke("MEGA refused the change feed.");
+                }
+
+                await Task.Delay(TimeSpan.FromSeconds(30), cancellationToken).ConfigureAwait(false);
+                return false;
+            }
+
             // -9 means this cursor is unknown. One quiet reload can replace it.
             // Repeating that fetch is what filled the activity log every few seconds.
             if (envelope.Code is -9 && !_changeFeedStale)
@@ -828,7 +842,7 @@ public sealed class MegaClient : ICloudStore, IDisposable
 
         if (followWait && !string.IsNullOrEmpty(envelope.WaitUrl))
         {
-            var waited = await GetTextAsync(envelope.WaitUrl, cancellationToken).ConfigureAwait(false);
+            var waited = await PostTextAsync(envelope.WaitUrl, cancellationToken).ConfigureAwait(false);
             if (string.IsNullOrWhiteSpace(waited))
             {
                 return false;
@@ -845,11 +859,15 @@ public sealed class MegaClient : ICloudStore, IDisposable
         return false;
     }
 
-    private async Task<string?> GetTextAsync(string url, CancellationToken cancellationToken)
+    private async Task<string?> PostTextAsync(string url, CancellationToken cancellationToken)
     {
         try
         {
-            using var response = await _http.GetAsync(url, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
+            using var request = new HttpRequestMessage(HttpMethod.Post, url)
+            {
+                Content = new ByteArrayContent(Array.Empty<byte>()),
+            };
+            using var response = await _http.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, cancellationToken).ConfigureAwait(false);
             if (response.Content.Headers.ContentLength == 0)
             {
                 return "";
@@ -864,8 +882,8 @@ public sealed class MegaClient : ICloudStore, IDisposable
     }
 
     internal static string ChangeFeedUrl(string sequence, string sessionId) =>
-        "https://g.api.mega.co.nz/wsc?v=3&sid=" + Uri.EscapeDataString(sessionId)
-        + "&sn=" + Uri.EscapeDataString(sequence);
+        "https://g.api.mega.co.nz/sc?sn=" + Uri.EscapeDataString(sequence)
+        + "&ssl=1&sid=" + Uri.EscapeDataString(sessionId);
 
     private string CurrentSequence()
     {

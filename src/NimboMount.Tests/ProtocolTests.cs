@@ -314,10 +314,10 @@ public class ProtocolTests
         Assert.Null(ready.WaitUrl);
 
         var feed = MegaClient.ChangeFeedUrl("Gt-009Sr-XA", "session/id");
-        Assert.Contains("/wsc?v=3&", feed);
-        Assert.Contains("sn=Gt-009Sr-XA", feed);
+        Assert.Contains("/sc?sn=Gt-009Sr-XA&ssl=1&", feed);
         Assert.Contains("sid=session%2Fid", feed);
-        Assert.DoesNotContain("/sc?id=", feed);
+        Assert.DoesNotContain("/wsc", feed);
+        Assert.DoesNotContain("id=Gt-009Sr-XA", feed);
     }
 
     private static JsonElement Parse(string json) => JsonSerializer.Deserialize<JsonElement>(json);

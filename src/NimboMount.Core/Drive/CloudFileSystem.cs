@@ -25,6 +25,9 @@ public sealed class CloudFileSystem : FileSystemBase
     private readonly byte[] _security;
     private string _label = "NimboMount";
     private Action<NotifyInfo[]>? _notify;
+    private readonly object _errorGate = new();
+    private string? _lastError;
+    private long _lastErrorTick;
 
     public CloudFileSystem(ICloudStore store, string workDirectory, Action<string>? log = null, Action<UploadSample>? progress = null)
     {
@@ -2163,7 +2166,7 @@ public sealed class CloudFileSystem : FileSystemBase
         var error = Unwrap(ex);
         if (error is MegaException mega)
         {
-            _log?.Invoke(mega.Message);
+            LogFailure(mega.Message);
             return mega.Code switch
             {
                 -17 => STATUS_DISK_FULL,
@@ -2174,8 +2177,25 @@ public sealed class CloudFileSystem : FileSystemBase
             };
         }
 
-        _log?.Invoke(error.Message);
+        LogFailure(error.Message);
         return STATUS_UNEXPECTED_IO_ERROR;
+    }
+
+    private void LogFailure(string message)
+    {
+        var now = Environment.TickCount64;
+        lock (_errorGate)
+        {
+            if (string.Equals(message, _lastError, StringComparison.Ordinal) && now - _lastErrorTick < 30_000)
+            {
+                return;
+            }
+
+            _lastError = message;
+            _lastErrorTick = now;
+        }
+
+        _log?.Invoke(message);
     }
 
     private static Entry EntryFrom(CloudNode node) => new()

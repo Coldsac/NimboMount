@@ -38,21 +38,51 @@ public sealed class MegaClient : ICloudStore, IDisposable
     private readonly HashSet<string> _hidden = new(StringComparer.Ordinal);
     private readonly HashSet<string> _incomingShares = new(StringComparer.Ordinal);
     private readonly Dictionary<string, RemoteNode> _unplaced = new(StringComparer.Ordinal);
+    private readonly string? _blockCacheRoot;
+    private readonly SemaphoreSlim _downloadSlots = new(MegaCrypto.UploadConnections, MegaCrypto.UploadConnections);
+    private readonly object _readGate = new();
+    private readonly Dictionary<string, BlockFetch> _fetches = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, LinkedListNode<CachedBlock>> _hotIndex = new(StringComparer.Ordinal);
+    private readonly LinkedList<CachedBlock> _hotOrder = new();
+    private readonly Dictionary<string, StreamCursor> _cursors = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, int> _epochs = new(StringComparer.Ordinal);
+    private readonly LinkedList<DiskBlock> _diskOrder = new();
+    private readonly Dictionary<string, LinkedListNode<DiskBlock>> _diskIndex = new(StringComparer.OrdinalIgnoreCase);
+    private long _diskBytes;
+    private bool _diskIndexed;
+    private bool _loggedTrim;
+
+    // Watched video stays on disk otherwise. 4 GB is enough for recent playback,
+    // and the cache drive keeps 2 GB free.
+    internal long DiskCacheCapBytes = 4L * 1024 * 1024 * 1024;
+    internal long DiskFreeReserveBytes = 2L * 1024 * 1024 * 1024;
 
     public MegaClient(Action<string>? log = null)
+        : this(log, CreateHandler(), blockCacheRoot: null)
+    {
+    }
+
+    internal MegaClient(HttpMessageHandler handler, string blockCacheRoot)
+        : this(null, handler, blockCacheRoot)
+    {
+    }
+
+    private MegaClient(Action<string>? log, HttpMessageHandler handler, string? blockCacheRoot)
     {
         _log = log;
-        var handler = new SocketsHttpHandler
-        {
-            AutomaticDecompression = DecompressionMethods.All,
-            PooledConnectionLifetime = TimeSpan.FromMinutes(10),
-            MaxConnectionsPerServer = MegaCrypto.UploadConnections + 2,
-            EnableMultipleHttp2Connections = true,
-            ConnectCallback = ConnectFast,
-        };
+        _blockCacheRoot = blockCacheRoot;
         _http = new HttpClient(handler) { Timeout = TimeSpan.FromMinutes(8) };
         _http.DefaultRequestHeaders.UserAgent.ParseAdd("NimboMount/1.0");
     }
+
+    private static SocketsHttpHandler CreateHandler() => new()
+    {
+        AutomaticDecompression = DecompressionMethods.All,
+        PooledConnectionLifetime = TimeSpan.FromMinutes(10),
+        MaxConnectionsPerServer = MegaCrypto.UploadConnections + 4,
+        EnableMultipleHttp2Connections = true,
+        ConnectCallback = ConnectFast,
+    };
 
     public string? Email { get; private set; }
 
@@ -234,6 +264,8 @@ public sealed class MegaClient : ICloudStore, IDisposable
             }
         }
 
+        ClearMemoryCache();
+
         try
         {
             await RefreshQuotaAsync(cancellationToken).ConfigureAwait(false);
@@ -324,6 +356,26 @@ public sealed class MegaClient : ICloudStore, IDisposable
                 Unlocked = true,
             };
             _serverSequence = "seed";
+        }
+    }
+
+    internal void SeedReadable(string handle, long size, byte[] aesKey, byte[] nonce, string downloadUrl)
+    {
+        lock (_gate)
+        {
+            _nodes[handle] = new RemoteNode
+            {
+                Handle = handle,
+                ParentHandle = RootHandle,
+                Type = 0,
+                Size = size,
+                Name = handle,
+                Unlocked = true,
+                AesKey = aesKey,
+                Nonce = nonce,
+                DownloadUrl = downloadUrl,
+                DownloadExpires = DateTimeOffset.UtcNow.AddHours(1),
+            };
         }
     }
 
@@ -418,17 +470,79 @@ public sealed class MegaClient : ICloudStore, IDisposable
         }
 
         count = (int)Math.Min(count, node.Size - offset);
-        const int blockSize = 1024 * 1024;
-        var done = 0;
-        while (done < count)
+        StreamCursor.Step step;
+        lock (_readGate)
         {
+            _cursors.TryGetValue(node.Handle, out var cursor);
+            step = cursor.Note(offset, count);
+            _cursors[node.Handle] = cursor;
+        }
+
+        // A seek, such as a player checking the end of a video, should not wait
+        // behind blocks that were only being fetched for the previous position.
+        if (step.Jumped)
+        {
+            CancelUnpinned(node.Handle);
+        }
+
+        var requested = new List<(long Start, int Length)>();
+        var covered = offset;
+        var end = offset + count;
+        while (covered < end)
+        {
+            var start = covered / StreamCursor.BlockBytes * StreamCursor.BlockBytes;
+            var length = BlockLength(node.Size, start);
+            if (length <= 0)
+            {
+                break;
+            }
+
+            if (requested.Count == 0 || requested[^1].Start != start)
+            {
+                requested.Add((start, length));
+            }
+
+            covered = start + length;
+        }
+
+        if (requested.Count == 0)
+        {
+            return;
+        }
+
+        // Playback walks forward. The block being read and the next ones share
+        // one download, on several connections. A single short probe does not
+        // pull the rest of the file.
+        var tasks = new Task<byte[]>[requested.Count];
+        for (var i = 0; i < requested.Count; i++)
+        {
+            tasks[i] = ReadBlockAsync(node, requested[i].Start, requested[i].Length, pin: true, cancellationToken);
+        }
+
+        if (step.Prefetch)
+        {
+            var ahead = requested[^1].Start + StreamCursor.BlockBytes;
+            for (var i = 0; i < StreamCursor.AheadBlocks && ahead < node.Size; i++)
+            {
+                var start = ahead;
+                var length = BlockLength(node.Size, start);
+                Forget(Task.Run(() => ReadBlockAsync(node, start, length, pin: false, CancellationToken.None)));
+                ahead += StreamCursor.BlockBytes;
+            }
+        }
+
+        var done = 0;
+        for (var i = 0; i < tasks.Length && done < count; i++)
+        {
+            var plain = await tasks[i].ConfigureAwait(false);
             var position = offset + done;
-            var blockIndex = position / blockSize;
-            var blockStart = blockIndex * blockSize;
-            var blockLength = (int)Math.Min(blockSize, node.Size - blockStart);
-            var plain = await LoadBlockAsync(node, blockStart, blockLength, cancellationToken).ConfigureAwait(false);
-            var inside = (int)(position - blockStart);
+            var inside = (int)(position - requested[i].Start);
             var copy = Math.Min(plain.Length - inside, count - done);
+            if (copy <= 0)
+            {
+                break;
+            }
+
             Buffer.BlockCopy(plain, inside, buffer, bufferOffset + done, copy);
             done += copy;
         }
@@ -594,7 +708,7 @@ public sealed class MegaClient : ICloudStore, IDisposable
             }
         }
 
-        TryDelete(Path.Combine(CacheRoot, created.Handle));
+        DiscardCached(created.Handle);
         UsedBytes = Math.Max(0, UsedBytes - replaced + length);
         return ToCloud(created);
     }
@@ -686,61 +800,190 @@ public sealed class MegaClient : ICloudStore, IDisposable
         return body;
     }
 
-    private async Task<byte[]> LoadBlockAsync(RemoteNode node, long start, int length, CancellationToken cancellationToken)
+    private async Task<byte[]> ReadBlockAsync(
+        RemoteNode node,
+        long start,
+        int length,
+        bool pin,
+        CancellationToken cancellationToken)
     {
-        var cacheDir = Path.Combine(CacheRoot, node.Handle);
-        Directory.CreateDirectory(cacheDir);
-        var cacheFile = Path.Combine(cacheDir, $"{start:x12}.bin");
-        if (File.Exists(cacheFile))
+        try
         {
-            var cached = await File.ReadAllBytesAsync(cacheFile, cancellationToken).ConfigureAwait(false);
-            if (cached.Length == length)
+            return await BlockAsync(node, start, length, pin, cancellationToken).ConfigureAwait(false);
+        }
+        catch (OperationCanceledException) when (pin && !cancellationToken.IsCancellationRequested)
+        {
+            return await BlockAsync(node, start, length, pin, cancellationToken).ConfigureAwait(false);
+        }
+    }
+
+    private Task<byte[]> BlockAsync(RemoteNode node, long start, int length, bool pin, CancellationToken cancellationToken)
+    {
+        var key = BlockKey(node.Handle, start);
+        if (TryHot(key, out var hot))
+        {
+            return Task.FromResult(hot);
+        }
+
+        var disk = ReadDisk(node.Handle, start, length);
+        if (disk != null)
+        {
+            StoreHot(key, disk);
+            return Task.FromResult(disk);
+        }
+
+        lock (_readGate)
+        {
+            if (_fetches.TryGetValue(key, out var existing))
             {
+                if (pin)
+                {
+                    existing.Pins++;
+                }
+
+                return existing.Work;
+            }
+
+            var created = new BlockFetch { Pins = pin ? 1 : 0 };
+            created.Work = Task.Run(() => DownloadCore(node, start, length, key, created));
+            _fetches[key] = created;
+            return created.Work;
+        }
+    }
+
+    private async Task<byte[]> DownloadCore(RemoteNode node, long start, int length, string key, BlockFetch fetch)
+    {
+        var epoch = Epoch(node.Handle);
+        var acquired = false;
+        try
+        {
+            await _downloadSlots.WaitAsync(fetch.Cancel.Token).ConfigureAwait(false);
+            acquired = true;
+            var cached = ReadDisk(node.Handle, start, length);
+            if (cached != null)
+            {
+                StoreHot(key, cached);
                 return cached;
             }
+
+            var cipher = await DownloadCipher(node, start, length, fetch.Cancel.Token).ConfigureAwait(false);
+            if (node.AesKey == null || node.Nonce == null)
+            {
+                throw new MegaException("This file has no readable key.");
+            }
+
+            MegaCrypto.CryptCtr(cipher, node.AesKey, node.Nonce, start);
+            if (Epoch(node.Handle) == epoch)
+            {
+                StoreHot(key, cipher);
+                try
+                {
+                    await WriteDiskAsync(node.Handle, start, cipher).ConfigureAwait(false);
+                    if (Epoch(node.Handle) != epoch)
+                    {
+                        var stale = Path.GetFullPath(Path.Combine(BlockFolder(node.Handle), $"{start:x12}.bin"));
+                        ForgetDisk(stale);
+                        TryDelete(stale);
+                    }
+                }
+                catch (IOException)
+                {
+                }
+                catch (UnauthorizedAccessException)
+                {
+                }
+            }
+
+            return cipher;
+        }
+        finally
+        {
+            if (acquired)
+            {
+                _downloadSlots.Release();
+            }
+
+            lock (_readGate)
+            {
+                if (_fetches.TryGetValue(key, out var current) && ReferenceEquals(current, fetch))
+                {
+                    _fetches.Remove(key);
+                }
+            }
+        }
+    }
+
+    private async Task<byte[]> DownloadCipher(RemoteNode node, long start, int length, CancellationToken cancellationToken)
+    {
+        var url = await DownloadUrlAsync(node, cancellationToken).ConfigureAwait(false);
+        var cipher = await ReadRange(url, start, length, cancellationToken).ConfigureAwait(false);
+        if (cipher != null)
+        {
+            return cipher;
         }
 
         await node.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
         try
         {
-            if (File.Exists(cacheFile))
-            {
-                var cached = await File.ReadAllBytesAsync(cacheFile, cancellationToken).ConfigureAwait(false);
-                if (cached.Length == length)
-                {
-                    return cached;
-                }
-            }
-
-            var url = await DownloadUrlAsync(node, cancellationToken).ConfigureAwait(false);
-            var end = start + length - 1;
-            using var response = await _http.GetAsync($"{url}/{start}-{end}", cancellationToken).ConfigureAwait(false);
-            if (!response.IsSuccessStatusCode)
+            if (node.DownloadUrl == url)
             {
                 node.DownloadUrl = null;
-                url = await DownloadUrlAsync(node, cancellationToken).ConfigureAwait(false);
-                using var retry = await _http.GetAsync($"{url}/{start}-{end}", cancellationToken).ConfigureAwait(false);
-                retry.EnsureSuccessStatusCode();
-                var cipherRetry = await retry.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-                MegaCrypto.CryptCtr(cipherRetry, node.AesKey!, node.Nonce!, start);
-                await File.WriteAllBytesAsync(cacheFile, cipherRetry, cancellationToken).ConfigureAwait(false);
-                return cipherRetry;
             }
+        }
+        finally
+        {
+            node.Gate.Release();
+        }
 
-            var cipher = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
-            if (cipher.Length < length)
+        url = await DownloadUrlAsync(node, cancellationToken).ConfigureAwait(false);
+        return await ReadRange(url, start, length, cancellationToken).ConfigureAwait(false)
+            ?? throw new MegaException("MEGA returned a short read.");
+    }
+
+    private async Task<byte[]?> ReadRange(string url, long start, int length, CancellationToken cancellationToken)
+    {
+        var end = start + length - 1;
+        using var response = await _http.GetAsync($"{url}/{start}-{end}", cancellationToken).ConfigureAwait(false);
+        if (!response.IsSuccessStatusCode)
+        {
+            return null;
+        }
+
+        var cipher = await response.Content.ReadAsByteArrayAsync(cancellationToken).ConfigureAwait(false);
+        if (cipher.Length < length)
+        {
+            throw new MegaException("MEGA returned a short read.");
+        }
+
+        return cipher.Length == length ? cipher : cipher[..length];
+    }
+
+    private async Task<string> DownloadUrlAsync(RemoteNode node, CancellationToken cancellationToken)
+    {
+        await node.Gate.WaitAsync(cancellationToken).ConfigureAwait(false);
+        try
+        {
+            if (node.DownloadUrl != null && DateTimeOffset.UtcNow < node.DownloadExpires)
             {
-                throw new MegaException("MEGA returned a short read.");
+                return node.DownloadUrl;
             }
 
-            if (cipher.Length > length)
+            var response = await InvokeAsync(new JsonObject
             {
-                cipher = cipher[..length];
+                ["a"] = "g",
+                ["g"] = 1,
+                ["ssl"] = 2,
+                ["n"] = node.Handle,
+            }, cancellationToken).ConfigureAwait(false);
+            var url = response.TryGetProperty("g", out var value) ? value.GetString() : null;
+            if (string.IsNullOrWhiteSpace(url))
+            {
+                throw new MegaException("MEGA did not return a download address.");
             }
 
-            MegaCrypto.CryptCtr(cipher, node.AesKey!, node.Nonce!, start);
-            await File.WriteAllBytesAsync(cacheFile, cipher, cancellationToken).ConfigureAwait(false);
-            return cipher;
+            node.DownloadUrl = url;
+            node.DownloadExpires = DateTimeOffset.UtcNow.AddMinutes(4);
+            return url;
         }
         finally
         {
@@ -748,29 +991,427 @@ public sealed class MegaClient : ICloudStore, IDisposable
         }
     }
 
-    private async Task<string> DownloadUrlAsync(RemoteNode node, CancellationToken cancellationToken)
+    private static int BlockLength(long size, long start)
     {
-        if (node.DownloadUrl != null && DateTimeOffset.UtcNow < node.DownloadExpires)
+        var remain = size - start;
+        if (remain <= 0)
         {
-            return node.DownloadUrl;
+            return 0;
         }
 
-        var response = await InvokeAsync(new JsonObject
+        return (int)Math.Min(StreamCursor.BlockBytes, remain);
+    }
+
+    private static string BlockKey(string handle, long start) => handle + ":" + start.ToString("x12");
+
+    private string BlockFolder(string handle) => Path.Combine(BlockCacheRoot, handle);
+
+    private string BlockCacheRoot => _blockCacheRoot ?? CacheRoot;
+
+    private bool TryHot(string key, out byte[] data)
+    {
+        lock (_readGate)
         {
-            ["a"] = "g",
-            ["g"] = 1,
-            ["ssl"] = 2,
-            ["n"] = node.Handle,
-        }, cancellationToken).ConfigureAwait(false);
-        var url = response.TryGetProperty("g", out var value) ? value.GetString() : null;
-        if (string.IsNullOrWhiteSpace(url))
-        {
-            throw new MegaException("MEGA did not return a download address.");
+            if (_hotIndex.TryGetValue(key, out var node))
+            {
+                _hotOrder.Remove(node);
+                _hotOrder.AddFirst(node);
+                data = node.Value.Data;
+                return true;
+            }
         }
 
-        node.DownloadUrl = url;
-        node.DownloadExpires = DateTimeOffset.UtcNow.AddMinutes(4);
-        return url;
+        data = [];
+        return false;
+    }
+
+    private void StoreHot(string key, byte[] data)
+    {
+        lock (_readGate)
+        {
+            if (_hotIndex.TryGetValue(key, out var existing))
+            {
+                _hotOrder.Remove(existing);
+                _hotOrder.AddFirst(existing);
+                return;
+            }
+
+            var node = _hotOrder.AddFirst(new CachedBlock(key, data));
+            _hotIndex[key] = node;
+            while (_hotOrder.Count > 32)
+            {
+                var last = _hotOrder.Last!;
+                _hotOrder.RemoveLast();
+                _hotIndex.Remove(last.Value.Key);
+            }
+        }
+    }
+
+    private byte[]? ReadDisk(string handle, long start, int length)
+    {
+        var path = Path.GetFullPath(Path.Combine(BlockFolder(handle), $"{start:x12}.bin"));
+        EnsureDiskIndex();
+        TouchDisk(path);
+        try
+        {
+            if (!File.Exists(path))
+            {
+                return null;
+            }
+
+            var cached = File.ReadAllBytes(path);
+            if (cached.Length != length)
+            {
+                return null;
+            }
+
+            TouchDisk(path);
+            return cached;
+        }
+        catch (IOException)
+        {
+            return null;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private async Task WriteDiskAsync(string handle, long start, byte[] plain)
+    {
+        EnsureDiskIndex();
+        TrimDiskCache();
+        var folder = BlockFolder(handle);
+        var finalPath = Path.GetFullPath(Path.Combine(folder, $"{start:x12}.bin"));
+        var partPath = finalPath + ".part";
+        if (!await TryWriteBlockAsync(folder, partPath, finalPath, plain).ConfigureAwait(false))
+        {
+            TrimDiskCache();
+            if (!await TryWriteBlockAsync(folder, partPath, finalPath, plain).ConfigureAwait(false))
+            {
+                TryDelete(partPath);
+                return;
+            }
+        }
+
+        RememberDisk(finalPath, plain.LongLength);
+        TrimDiskCache();
+    }
+
+    private async Task<bool> TryWriteBlockAsync(string folder, string partPath, string finalPath, byte[] plain)
+    {
+        try
+        {
+            Directory.CreateDirectory(folder);
+            await File.WriteAllBytesAsync(partPath, plain).ConfigureAwait(false);
+            File.Move(partPath, finalPath, overwrite: true);
+            return true;
+        }
+        catch (IOException)
+        {
+            TryDelete(partPath);
+            return false;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            TryDelete(partPath);
+            return false;
+        }
+    }
+
+    private void EnsureDiskIndex()
+    {
+        lock (_readGate)
+        {
+            if (_diskIndexed)
+            {
+                return;
+            }
+        }
+
+        var found = new List<(string Path, long Length, DateTime Written)>();
+        var root = BlockCacheRoot;
+        if (Directory.Exists(root))
+        {
+            foreach (var path in Directory.EnumerateFiles(root, "*", SearchOption.AllDirectories))
+            {
+                if (path.EndsWith(".part", StringComparison.OrdinalIgnoreCase))
+                {
+                    TryDelete(path);
+                    continue;
+                }
+
+                if (!path.EndsWith(".bin", StringComparison.OrdinalIgnoreCase))
+                {
+                    continue;
+                }
+
+                try
+                {
+                    var info = new FileInfo(path);
+                    found.Add((Path.GetFullPath(path), info.Length, info.LastWriteTimeUtc));
+                }
+                catch (IOException)
+                {
+                }
+            }
+        }
+
+        found.Sort((left, right) => left.Written.CompareTo(right.Written));
+        lock (_readGate)
+        {
+            if (_diskIndexed)
+            {
+                return;
+            }
+
+            foreach (var item in found)
+            {
+                AddDiskLocked(item.Path, item.Length);
+            }
+
+            _diskIndexed = true;
+        }
+
+        TrimDiskCache();
+    }
+
+    private void RememberDisk(string path, long length)
+    {
+        lock (_readGate)
+        {
+            if (_diskIndex.TryGetValue(path, out var existing))
+            {
+                _diskBytes -= existing.Value.Length;
+                existing.Value.Length = length;
+                _diskBytes += length;
+                _diskOrder.Remove(existing);
+                _diskOrder.AddLast(existing);
+                return;
+            }
+
+            AddDiskLocked(path, length);
+        }
+    }
+
+    private void AddDiskLocked(string path, long length)
+    {
+        var node = _diskOrder.AddLast(new DiskBlock(path, length));
+        _diskIndex[path] = node;
+        _diskBytes += length;
+    }
+
+    private void TouchDisk(string path)
+    {
+        lock (_readGate)
+        {
+            if (!_diskIndex.TryGetValue(path, out var node))
+            {
+                return;
+            }
+
+            _diskOrder.Remove(node);
+            _diskOrder.AddLast(node);
+        }
+    }
+
+    private void ForgetDisk(string path)
+    {
+        lock (_readGate)
+        {
+            RemoveDiskLocked(path);
+        }
+    }
+
+    private void ForgetDiskUnder(string folder)
+    {
+        var prefix = Path.GetFullPath(folder).TrimEnd(Path.DirectorySeparatorChar) + Path.DirectorySeparatorChar;
+        lock (_readGate)
+        {
+            foreach (var path in _diskIndex.Keys.Where(path => path.StartsWith(prefix, StringComparison.OrdinalIgnoreCase)).ToArray())
+            {
+                RemoveDiskLocked(path);
+            }
+        }
+    }
+
+    private void RemoveDiskLocked(string path)
+    {
+        if (!_diskIndex.Remove(path, out var node))
+        {
+            return;
+        }
+
+        _diskBytes -= node.Value.Length;
+        _diskOrder.Remove(node);
+        if (_diskBytes < 0)
+        {
+            _diskBytes = 0;
+        }
+    }
+
+    private void TrimDiskCache()
+    {
+        EnsureDiskIndex();
+        List<string> doomed;
+        lock (_readGate)
+        {
+            var excess = _diskBytes - DiskCacheCapBytes;
+            var freeShort = DiskFreeReserveBytes - FreeBytes();
+            var need = Math.Max(excess, freeShort);
+            doomed = [];
+            while (need > 0 && _diskOrder.First != null)
+            {
+                var node = _diskOrder.First;
+                var length = node.Value.Length;
+                RemoveDiskLocked(node.Value.Path);
+                doomed.Add(node.Value.Path);
+                need -= length;
+            }
+        }
+
+        if (doomed.Count == 0)
+        {
+            return;
+        }
+
+        foreach (var path in doomed)
+        {
+            TryDelete(path);
+            RemoveEmptyCacheFolders(path);
+        }
+
+        if (!_loggedTrim)
+        {
+            _loggedTrim = true;
+            _log?.Invoke("Removed old playback cache to leave free disk space.");
+        }
+    }
+
+    private long FreeBytes()
+    {
+        try
+        {
+            var root = Path.GetPathRoot(Path.GetFullPath(BlockCacheRoot));
+            if (string.IsNullOrEmpty(root))
+            {
+                return long.MaxValue;
+            }
+
+            return new DriveInfo(root).AvailableFreeSpace;
+        }
+        catch (IOException)
+        {
+            return long.MaxValue;
+        }
+        catch (UnauthorizedAccessException)
+        {
+            return long.MaxValue;
+        }
+    }
+
+    private void RemoveEmptyCacheFolders(string path)
+    {
+        var root = Path.GetFullPath(BlockCacheRoot).TrimEnd(Path.DirectorySeparatorChar);
+        var dir = Path.GetDirectoryName(path);
+        while (!string.IsNullOrEmpty(dir)
+            && dir.StartsWith(root, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(dir, root, StringComparison.OrdinalIgnoreCase))
+        {
+            try
+            {
+                if (Directory.EnumerateFileSystemEntries(dir).Any())
+                {
+                    return;
+                }
+
+                Directory.Delete(dir);
+            }
+            catch (IOException)
+            {
+                return;
+            }
+            catch (UnauthorizedAccessException)
+            {
+                return;
+            }
+
+            dir = Path.GetDirectoryName(dir);
+        }
+    }
+
+    private int Epoch(string handle)
+    {
+        lock (_readGate)
+        {
+            return _epochs.TryGetValue(handle, out var epoch) ? epoch : 0;
+        }
+    }
+
+    private void CancelUnpinned(string handle)
+    {
+        CancellationTokenSource[] tokens;
+        var prefix = handle + ":";
+        lock (_readGate)
+        {
+            tokens = _fetches
+                .Where(pair => pair.Key.StartsWith(prefix, StringComparison.Ordinal) && pair.Value.Pins == 0)
+                .Select(pair => pair.Value.Cancel)
+                .ToArray();
+        }
+
+        foreach (var token in tokens)
+        {
+            try
+            {
+                token.Cancel();
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }
+    }
+
+    private void DiscardCached(string handle)
+    {
+        lock (_readGate)
+        {
+            _epochs[handle] = (_epochs.TryGetValue(handle, out var epoch) ? epoch : 0) + 1;
+            _cursors.Remove(handle);
+            var prefix = handle + ":";
+            foreach (var key in _hotIndex.Keys.Where(key => key.StartsWith(prefix, StringComparison.Ordinal)).ToArray())
+            {
+                if (_hotIndex.Remove(key, out var node))
+                {
+                    _hotOrder.Remove(node);
+                }
+            }
+        }
+
+        CancelUnpinned(handle);
+        var folder = BlockFolder(handle);
+        ForgetDiskUnder(folder);
+        TryDelete(folder);
+    }
+
+    private void ClearMemoryCache()
+    {
+        lock (_readGate)
+        {
+            _hotIndex.Clear();
+            _hotOrder.Clear();
+            _cursors.Clear();
+        }
+    }
+
+    private static void Forget(Task task)
+    {
+        _ = task.ContinueWith(
+            static completed => _ = completed.Exception,
+            CancellationToken.None,
+            TaskContinuationOptions.OnlyOnFaulted | TaskContinuationOptions.ExecuteSynchronously,
+            TaskScheduler.Default);
     }
 
     private async Task<bool> ConsumeEnvelopeAsync(ChangeEnvelope envelope, bool followWait, CancellationToken cancellationToken)
@@ -1089,7 +1730,7 @@ public sealed class MegaClient : ICloudStore, IDisposable
         if (existing != null && (existing.Size != node.Size || !KeysEqual(existing.RawKey, node.RawKey)))
         {
             node.DownloadUrl = null;
-            TryDelete(Path.Combine(CacheRoot, node.Handle));
+            DiscardCached(node.Handle);
         }
         else if (existing != null)
         {
@@ -1531,7 +2172,7 @@ public sealed class MegaClient : ICloudStore, IDisposable
             RemoveTree(child);
         }
 
-        TryDelete(Path.Combine(CacheRoot, node.Handle));
+        DiscardCached(node.Handle);
     }
 
     private CloudNode ToCloud(RemoteNode node) => new()
@@ -1867,6 +2508,63 @@ public sealed class MegaClient : ICloudStore, IDisposable
         Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData),
         "NimboMount",
         "blocks");
+
+    internal struct StreamCursor
+    {
+        public const int BlockBytes = 1024 * 1024;
+        public const int AheadAfterBytes = 256 * 1024;
+        public const int AheadBlocks = 8;
+
+        private bool _open;
+        private long _end;
+        private long _run;
+
+        public readonly record struct Step(bool Prefetch, bool Jumped);
+
+        public Step Note(long offset, int count)
+        {
+            var continued = _open && offset <= _end && offset >= _end - BlockBytes;
+            var jumped = _open && !continued;
+            if (!continued)
+            {
+                _run = count;
+                _end = offset + count;
+            }
+            else if (offset + count > _end)
+            {
+                _run += offset + count - _end;
+                _end = offset + count;
+            }
+
+            _open = true;
+            // Stay inside the first block on a short open or a scanner probe.
+            // Prefetch begins once playback has moved into the following block.
+            return new Step(_run >= AheadAfterBytes && _end > BlockBytes, jumped);
+        }
+    }
+
+    private sealed class BlockFetch
+    {
+        public Task<byte[]> Work { get; set; } = System.Threading.Tasks.Task.FromResult(Array.Empty<byte>());
+
+        public CancellationTokenSource Cancel { get; } = new();
+
+        public int Pins;
+    }
+
+    private sealed class CachedBlock(string key, byte[] data)
+    {
+        public string Key { get; } = key;
+
+        public byte[] Data { get; } = data;
+    }
+
+    private sealed class DiskBlock(string path, long length)
+    {
+        public string Path { get; } = path;
+
+        public long Length { get; set; } = length;
+    }
 
     private sealed class RemoteNode
     {
